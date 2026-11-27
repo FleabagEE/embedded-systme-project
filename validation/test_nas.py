@@ -14,8 +14,8 @@ import tensorflow as tf
 from nas import search
 from nas.analysis import hypervolume, pareto
 from nas.config import ROOT, load_config
-from nas.data import datasets, load, inventory, frontend
-from nas.model import activation_peak, build, export, macs, representative
+from nas.data import representative, datasets, load, inventory, frontend
+from nas.model import activation_peak, build, export, macs
 from nas.protocol import COLUMNS, Conflict, Report, feasible, proxy
 from nas.run import run
 from validation.fixture import create
@@ -344,6 +344,32 @@ class Integration(unittest.TestCase):
             self.assertTrue(row["macro_f1"])
             self.assertEqual(row["objective_f1"], "0.0")
             self.assertEqual(row["valid_candidate"], "0")
+
+    def test_portable_archive_without_raw_audio(self):
+        import copy
+        from nas.data import package_cache
+
+        cfg = copy.deepcopy(self.cfg)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cache = self.data[64]
+            archive = package_cache(cache["folder"], base / "drive")
+            self.assertTrue(archive.is_file())
+            cfg["environment"].update(
+                host="colab",
+                feature_cache_dir=str(archive.parent),
+                local_cache_dir=str(base / "local"),
+                dataset_drive_path=str(base / "absent"),
+            )
+            cfg["search"]["mel_bins"] = [64]
+            with patch("nas.data.inventory", side_effect=AssertionError("raw audio accessed")):
+                copied = datasets(cfg)[64]
+                self.assertEqual(cache["fingerprint"], copied["fingerprint"])
+                np.testing.assert_array_equal(cache["calibration"], copied["calibration"])
+                with patch(
+                    "nas.data.shutil.copyfile", side_effect=AssertionError("redundant transfer")
+                ):
+                    self.assertEqual(datasets(cfg)[64]["folder"], copied["folder"])
 
     def test_colab_cache_staging_and_repair(self):
         import copy

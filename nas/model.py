@@ -7,6 +7,7 @@ import tensorflow as tf
 from tensorflow.keras import layers as L
 
 from quantization.validate_int8 import TFLiteRunner
+from .data import representative as representative  # Preserve the original import path.
 
 
 def build(shape, stages, seed):
@@ -53,20 +54,6 @@ def macs(model):
         elif isinstance(layer, L.Dense):
             total += layer.input.shape[-1] * layer.units
     return int(total)
-
-
-def representative(data, count):
-    x, y = data["train"]
-    # Round-robin over classes and use one variant per clip for calibration.
-    if len(y) < count:
-        raise ValueError(f"Calibration requires {count} distinct training rows, found {len(y)}")
-    indices = []
-    for variant in range(3):
-        groups = [np.flatnonzero(y[variant::3] == label) * 3 + variant for label in range(10)]
-        indices.extend(g[i] for i in range(max(map(len, groups))) for g in groups if i < len(g))
-        if len(indices) >= count:
-            break
-    return x[indices[:count]]
 
 
 def export(model, samples):

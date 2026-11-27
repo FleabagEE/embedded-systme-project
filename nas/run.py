@@ -14,8 +14,8 @@ import yaml
 
 from . import search
 from .config import ROOT, board_value, digest, versions
-from .data import CLASS_NAMES, datasets, sha
-from .model import activation_peak, build, export, macs, representative
+from .data import CLASS_NAMES, datasets, representative, sha
+from .model import activation_peak, build, export, macs
 from .protocol import (
     COLUMNS,
     HW,
@@ -60,8 +60,17 @@ def params_from_request(folder, row):
 
 def semantic(cfg):
     result = copy.deepcopy(cfg)
-    for k in ("host", "resume", "local_dataset_path", "dataset_drive_path", "output_root"):
-        del result["environment"][k]
+    for k in (
+        "host",
+        "resume",
+        "local_dataset_path",
+        "dataset_drive_path",
+        "output_root",
+        "feature_cache_dir",
+        "local_cache_dir",
+        "raw_archive",
+    ):
+        result["environment"].pop(k, None)
     return result
 
 
@@ -155,7 +164,7 @@ def check_input(folder, fingerprint, tensor):
     return reference
 
 
-def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
+def publish_request(cfg, data, folder, report, entry, old, number, study_id, persist):
     env, app = cfg["environment"], cfg["application"]
     params = entry["params"]
     mel, board = params["mel_bins"], params.get("platform", study_id)
@@ -165,7 +174,6 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
     shape = ds["train"][0].shape[1:]
     arch_id = digest([stages, spec])
     base = f"trial_{number:03}"
-    started = time.monotonic()
     request = dict(
         run_id=report.run_id,
         trial_num=number,
@@ -281,8 +289,24 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
         f"mel={mel} MACs={request.get('MACs')} stages={stages} dummy={'error' if error else 'ready'}",
         flush=True,
     )
+    return initial, request, model, error
+
+
+def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
+    started = time.monotonic()
+    env = cfg["environment"]
+    initial, request, model, error = publish_request(
+        cfg, data, folder, report, entry, old, number, study_id, persist
+    )
+    ds = data[request["mel_bins"]]
+    samples = ds["calibration"]
+    trained_path = folder / f"trial_{number:03}_trained.tflite"
+    penalty = float(initial["penalty_energy_mj"])
     if not error and env["measurement"] == "proxy":
-        report.measurement(initial, proxy(initial, cfg, len(content)))
+        report.measurement(
+            initial,
+            proxy(initial, cfg, (folder / f"trial_{number:03}_dummy.tflite").stat().st_size),
+        )
     terminal = None
 
     def observe():
@@ -374,7 +398,10 @@ def run(cfg):
             shared.mkdir(exist_ok=True)
             write_json(shared / "manifest.json", ds["manifest"])
             print(f"Shared manifest: {(shared / 'manifest.json').resolve()}", flush=True)
-            ds["calibration"] = representative(ds, cfg["quantization"]["representative_samples"])
+            if "calibration" not in ds:
+                ds["calibration"] = representative(
+                    ds, cfg["quantization"]["representative_samples"]
+                )
             ds["calibration_sha256"] = hashlib.sha256(ds["calibration"].tobytes()).hexdigest()
         order = search.schedule(cfg)
         store = folder / "optuna_history.json"

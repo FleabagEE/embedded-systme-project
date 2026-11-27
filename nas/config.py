@@ -29,7 +29,7 @@ def board_value(mapping, board, mel):
     return value[str(mel)] if isinstance(value, dict) else value
 
 
-def load_config(path):
+def load_config(path, environment_overrides=None):
     default = yaml.safe_load(DEFAULTS.read_text())
     cfg = copy.deepcopy(default)
     for section, fields in yaml.safe_load(Path(path).read_text()).items():
@@ -40,6 +40,8 @@ def load_config(path):
         ):
             raise ValueError(f"Unknown config section or setting in {section}")
         cfg[section].update(fields)
+    if environment_overrides:
+        cfg["environment"].update(environment_overrides)
     a, e, s, t, q, p = (
         cfg[k]
         for k in ("application", "environment", "search", "training", "quantization", "proxy")

@@ -4,12 +4,12 @@
 
 import csv
 import hashlib
-import importlib.metadata as metadata
+import time
 import json
 import shutil
 import tempfile
 from pathlib import Path
-from zipfile import BadZipFile
+from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
 import librosa
 import numpy as np
@@ -29,7 +29,7 @@ CLASS_NAMES = (
     "siren",
     "street_music",
 )
-COLAB_CACHE = Path("/content/nas-features")
+COLAB_CACHE = Path("/content/feature-cache")
 FOLDS = {"train": list(range(1, 9)), "val": [9], "test": [10]}
 
 
@@ -68,10 +68,15 @@ def frontend(mel):
         eval_crop="center",
         short_clip_pad="symmetric zeros",
         class_order=list(CLASS_NAMES),
-        versions={
-            p: metadata.version(p) for p in ("librosa", "numpy", "soundfile", "soxr", "scipy")
-        },
     )
+
+
+def dataset_root(path):
+    path = Path(path).expanduser().resolve()
+    for root in (path, path.parent, path / "UrbanSound8K", path / "urbansound8k"):
+        if (root / "metadata/UrbanSound8K.csv").is_file() and (root / "audio").is_dir():
+            return root
+    raise FileNotFoundError(f"Cannot locate UrbanSound8K metadata and audio under {path}")
 
 
 def inventory(root):
@@ -87,6 +92,9 @@ def inventory(root):
             ):
                 raise ValueError(f"Invalid UrbanSound8K record {name}")
             path = root / "audio" / f"fold{fold}" / name
+            info = sf.info(path)
+            if min(info.frames, info.samplerate, info.channels) < 1:
+                raise ValueError(f"Invalid audio header: {path}")
             records.append((name, fold, label, sha(path)))
     if len({r[0] for r in records}) != len(records) or {r[1] for r in records} != set(range(1, 11)):
         raise ValueError("Expected unique clips and all ten UrbanSound8K folds")
@@ -152,6 +160,8 @@ def build(folder, root, records, spec, source_hash):
                 for wave in crops(root / "audio" / f"fold{fold}" / name, name, split == "train"):
                     x[i, :, :, 0] = extract(wave, mel)
                     i += 1
+                    if i % 1000 == 0 or i == len(rows):
+                        print(f"{split}: {i}/{len(rows)} feature rows", flush=True)
         np.savez(
             folder / f"{split}_index.npz",
             clip_ids=[r[0] for r in rows],
@@ -175,6 +185,7 @@ def build(folder, root, records, spec, source_hash):
         for i in range(0, len(x), 64):
             x[i : i + 64, ..., 0] = (x[i : i + 64, ..., 0] - mean) / (std + spec["epsilon"])
         x.flush()
+    (folder / "inventory.json").write_text(json.dumps(records))
     manifest = dict(
         frontend=spec,
         dataset_sha256=source_hash,
@@ -189,7 +200,8 @@ def build(folder, root, records, spec, source_hash):
 def manifest_metadata(manifest):
     core = {k: manifest[k] for k in ("frontend", "dataset_sha256", "mean", "std", "files")}
     return dict(
-        cache_fingerprint=digest(core),
+        cache_fingerprint=digest([manifest["frontend"], manifest["dataset_sha256"]]),
+        content_sha256=digest(core),
         feature_layout="NHWC",
         normalization_formula="(log_mel - mean) / (std + epsilon)",
         epsilon=manifest["frontend"]["epsilon"],
@@ -221,7 +233,12 @@ def load(folder, spec, source_hash, records):
                 raise ValueError(f"Cache checksum mismatch: {folder / file}")
         x = np.load(folder / f"{split}.npy", mmap_mode="r")
         with np.load(folder / f"{split}_index.npz", allow_pickle=False) as idx:
-            if list(zip(idx["clip_ids"], idx["folds"], idx["labels"])) != rows:
+            if (
+                any(idx[k].shape != (len(rows),) for k in ("clip_ids", "folds", "labels"))
+                or idx["clip_ids"].dtype.kind != "U"
+                or any(idx[k].dtype.kind not in "iu" for k in ("folds", "labels"))
+                or list(zip(idx["clip_ids"], idx["folds"], idx["labels"])) != rows
+            ):
                 raise ValueError(
                     f"Incorrect {split} labels, clip identities or fold/crop membership"
                 )
@@ -232,54 +249,199 @@ def load(folder, spec, source_hash, records):
     return data
 
 
+def representative(data, count):
+    x, y = data["train"]
+    # Round-robin over classes and use one variant per clip for calibration.
+    if len(y) < count:
+        raise ValueError(f"Calibration requires {count} distinct training rows, found {len(y)}")
+    indices = []
+    for variant in range(3):
+        groups = [np.flatnonzero(y[variant::3] == label) * 3 + variant for label in range(10)]
+        indices.extend(g[i] for i in range(max(map(len, groups))) for g in groups if i < len(g))
+        if len(indices) >= count:
+            break
+    return x[indices[:count]]
+
+
+CACHE_FILES = {"manifest.json", "inventory.json"} | {
+    split + suffix for split in FOLDS for suffix in (".npy", "_index.npz")
+}
+
+
+def read_cache(folder, spec, expected_source=None):
+    records = json.loads((folder / "inventory.json").read_text())
+    source = digest(records)
+    if expected_source and source != expected_source:
+        raise ValueError("different dataset identity")
+    if (
+        not records
+        or any(not isinstance(r, list) or len(r) != 4 for r in records)
+        or len({r[0] for r in records}) != len(records)
+        or {r[1] for r in records} != set(range(1, 11))
+        or any(not 0 <= r[2] < len(CLASS_NAMES) for r in records)
+    ):
+        raise ValueError("invalid cached UrbanSound8K inventory")
+    data = load(folder, spec, source, records)
+    if sha(folder / "inventory.json") != data["manifest"]["files"]["inventory.json"]:
+        raise ValueError("inventory checksum mismatch")
+    data["folder"] = folder
+    data["calibration"] = representative(data, 200)
+    return data
+
+
+def package_cache(folder, output):
+    folder, output = Path(folder).resolve(), Path(output).resolve()
+    manifest = json.loads((folder / "manifest.json").read_text())
+    read_cache(folder, frontend(manifest["frontend"]["mel_bins"]))
+    output.mkdir(parents=True, exist_ok=True)
+    name = f"v1_1s_{manifest['frontend']['mel_bins']}_{manifest['cache_fingerprint']}.zip"
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        path = Path(tmp) / name
+        with ZipFile(path, "w", ZIP_DEFLATED, compresslevel=1) as archive:
+            for file in sorted(CACHE_FILES):
+                archive.write(folder / file, file)
+        path.replace(output / name)
+    print(
+        f"Portable archive: {output / name} ({(output / name).stat().st_size:,} bytes)", flush=True
+    )
+    return output / name
+
+
+def stage_cache(source, target, spec, identity):
+    # Publish only a complete validated local copy. Preserve damaged session copies.
+    index = 0
+    while target.exists():
+        try:
+            return read_cache(target, spec, identity)
+        except CACHE_ERRORS as exc:
+            print(f"Rejected {target}: {exc}", flush=True)
+            index += 1
+            target = target.parent / f"{source.stem}-restaged-{index}"
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        stage = Path(tmp) / "cache"
+        if source.is_dir():
+            shutil.copytree(source, stage)
+        else:
+            stage.mkdir()
+            archive_path = Path(tmp) / "transfer.zip"
+            shutil.copyfile(source, archive_path)
+            with ZipFile(archive_path) as archive:
+                if sorted(archive.namelist()) != sorted(CACHE_FILES):
+                    raise ValueError("archive has unexpected or missing cache files")
+                archive.extractall(stage)
+        read_cache(stage, spec, identity)
+        stage.rename(target)
+    return read_cache(target, spec, identity)
+
+
+CACHE_ERRORS = (
+    ValueError,
+    KeyError,
+    IndexError,
+    TypeError,
+    EOFError,
+    FileNotFoundError,
+    BadZipFile,
+)
+
+
 def datasets(cfg):
     env = cfg["environment"]
     colab = env["host"] == "colab"
-    root = Path(env["dataset_drive_path"]) if colab else ROOT / env["local_dataset_path"]
-    records = inventory(root)
-    source_hash = digest(records)
-    store = (Path(env["output_root"]) if colab else ROOT / "communications") / ".feature-cache"
+    default_store = (
+        Path(env["output_root"]).parent / "FeatureCache"
+        if colab
+        else ROOT / "communications/.feature-cache"
+    )
+    store = Path(env.get("feature_cache_dir") or default_store).expanduser().resolve()
+    local = Path(env.get("local_cache_dir") or COLAB_CACHE) if colab else store
     store.mkdir(parents=True, exist_ok=True)
+    local.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    records = root = None
+    if not colab:
+        root = dataset_root(ROOT / env["local_dataset_path"])
+        print(f"Checking metadata, audio headers and hashes at {root}", flush=True)
+        records = inventory(root)
+        print(f"Validated {len(records)} clips at {root}", flush=True)
+    identity = digest(records) if records else None
     result = {}
-    for mel in cfg["search"]["mel_bins"]:
-        spec = frontend(mel)
-        name = f"v1_1s_{mel}_{digest([spec, source_hash])}"
-        revision = 0
-        while True:
-            candidate = name if revision == 0 else f"{name}-repair-{revision}"
-            folder = store / candidate
-            local = COLAB_CACHE / candidate if colab else folder
-            local.parent.mkdir(parents=True, exist_ok=True)
-            newly_built = not folder.exists()
-            if newly_built:
-                # Writable memory maps stay on local disk even when Drive is mounted via FUSE.
-                with tempfile.TemporaryDirectory(dir=local.parent) as staging:
-                    staged = Path(staging) / candidate
-                    staged.mkdir()
-                    build(staged, root, records, spec, source_hash)
-                    if colab:
-                        with tempfile.TemporaryDirectory(dir=store) as upload:
-                            copied = Path(upload) / candidate
-                            shutil.copytree(staged, copied)
-                            copied.rename(folder)
-                    if not local.exists():
-                        staged.rename(local)
-            try:
-                if colab and not local.exists():
-                    local.parent.mkdir(parents=True, exist_ok=True)
-                    with tempfile.TemporaryDirectory(dir=local.parent) as staging:
-                        copied = Path(staging) / candidate
-                        shutil.copytree(folder, copied)
-                        copied.rename(local)
-                result[mel] = load(local, spec, source_hash, records)
-                break
-            except (ValueError, KeyError, EOFError, FileNotFoundError, BadZipFile) as exc:
-                if newly_built:
-                    raise
-                print(f"Rejected immutable cache {local}: {exc}", flush=True)
-                revision += 1
-        print(
-            f"Verified {mel}-mel manifest {(folder / 'manifest.json').resolve()}, train shape {result[mel]['train'][0].shape}",
-            flush=True,
-        )
+    with tempfile.TemporaryDirectory(dir=local) as scratch:
+        for mel in cfg["search"]["mel_bins"]:
+            spec = frontend(mel)
+            prefix = f"v1_1s_{mel}_"
+            candidates = sorted(
+                store.glob(prefix + (digest([spec, identity]) if identity else "") + "*")
+            )
+            data = None
+            for source in candidates:
+                if not source.is_dir() and source.suffix != ".zip":
+                    continue
+                try:
+                    found = (
+                        stage_cache(source, local / source.stem, spec, identity)
+                        if colab or source.is_file()
+                        else read_cache(source, spec, identity)
+                    )
+                except CACHE_ERRORS as exc:
+                    print(f"Cannot reuse {source}: {exc}", flush=True)
+                    continue
+                if data and found["fingerprint"] != data["fingerprint"]:
+                    raise ValueError(
+                        f"Multiple compatible datasets in {store}; select a single-dataset cache directory"
+                    )
+                data = found
+                if identity:
+                    break
+            if data is None:
+                print(f"No validated {mel}-mel cache in {store}. Preparing locally.", flush=True)
+                if root is None:
+                    raw = Path(scratch) / "raw"
+                    raw_path = Path(env["dataset_drive_path"])
+                    archive_path = (
+                        Path(env["raw_archive"])
+                        if env.get("raw_archive")
+                        else raw_path.with_suffix(".zip")
+                    )
+                    if archive_path.is_file():
+                        print(f"Staging raw archive {archive_path}", flush=True)
+                        local_archive = Path(scratch) / "audio.zip"
+                        shutil.copyfile(archive_path, local_archive)
+                        with ZipFile(local_archive) as archive:
+                            archive.extractall(raw)
+                        root = dataset_root(raw)
+                    else:
+                        src = dataset_root(env["dataset_drive_path"])
+                        shutil.copytree(src / "metadata", raw / "metadata")
+                        shutil.copytree(src / "audio", raw / "audio")
+                        root = raw
+                    records = inventory(root)
+                    if identity and digest(records) != identity:
+                        raise ValueError("Raw dataset differs from selected feature cache")
+                    identity = digest(records)
+                name = prefix + digest([spec, identity])
+                folder = store / name
+                revision = 0
+                while folder.exists() or (local / folder.name).exists():
+                    revision += 1
+                    folder = store / f"{name}-repair-{revision}"
+                staged = Path(scratch) / folder.name
+                staged.mkdir()
+                build(staged, root, records, spec, identity)
+                read_cache(staged, spec, identity)
+                if local != store:
+                    with tempfile.TemporaryDirectory(dir=store) as tmp:
+                        copy = Path(tmp) / "cache"
+                        shutil.copytree(staged, copy)
+                        copy.rename(folder)
+                staged.rename(local / folder.name)
+                data = read_cache(local / folder.name, spec, identity)
+            identity = data["manifest"]["dataset_sha256"]
+            result[mel] = data
+            folder = data["folder"]
+            size = sum((folder / name).stat().st_size for name in CACHE_FILES)
+            print(
+                f"Cache ready: {folder.resolve() / 'manifest.json'} ({size:,} bytes, {time.monotonic() - started:.1f}s); persistent directory: {store}",
+                flush=True,
+            )
     return result

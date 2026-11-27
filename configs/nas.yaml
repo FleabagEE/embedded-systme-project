@@ -22,6 +22,9 @@ environment:
   run_name: audio_nas
   dataset_drive_path: /content/drive/MyDrive/EmbeddedSystem/UrbanSound8K
   output_root: /content/drive/MyDrive/EmbeddedSystem/CREST
+  feature_cache_dir: null
+  local_cache_dir: null
+  raw_archive: null
   local_dataset_path: null
   hil_frontend_confirmed: false
   hil_128_confirmed: false

@@ -72,7 +72,7 @@ For the dummy model use `input_dtype`, `input_shape`, and `input_quantization.sc
 
 For trained-model comparison read the attempt-specific file named by `trained_input_metadata` after training completes. Match its attempt ID and model SHA256 before using its `input` parameters. This file can be absent for canceled or pending training. Only the dummy request triggers measurement. `dense_flag_supported` records converter support for the Dense-only switch. The host verifies that each FullyConnected INT8 weight tensor has one positive scale and one zero point equal to zero. Convolutions retain the converter's per-channel quantization.
 
-The [hardware integration sample](deployment/sample_64/trial_001_config.json) ships with its [dummy INT8 model](deployment/sample_64/trial_001_dummy.tflite) and [64-mel manifest](deployment/sample_64/features_64/manifest.json). The sample uses generated audio for a reproducible interface test. For a deployment run, load the manifest and input parameters from that run's request.
+The [standalone hardware integration package](deployment/sample_64/README.md) includes a lightweight depthwise model for each board and a shared manifest from the real UrbanSound8K training folds. Run its driver against a fresh worker directory to test the production row → dummy → request publication order. Only trial 001 is initially pending in the packaged report. The example CSV contains simulated values. For deployment, use the manifest and input parameters referenced by the current request.
 
 ## 4. Measurement definition and units
 

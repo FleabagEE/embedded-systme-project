@@ -6,7 +6,19 @@ Search UrbanSound8K architectures and target boards with two objectives, validat
 
 Open `run_nas.ipynb` in a Python 3.11 or 3.12 Colab runtime. Set the checkout, run name, dataset path, and search overrides in its first code cell. The checkout on `crest_integration` must contain this implementation. The remaining cells mount Drive, check out the branch, install the pinned environment, print versions, prepare both caches, and run or resume the search. Colab uses its runtime Python inside an isolated environment. Python 3.12 uses the legacy Keras API with TensorFlow 2.19.1.
 
-The dataset needs `metadata/UrbanSound8K.csv` and `audio/fold1/` through `audio/fold10/`. The initial Drive inspection found those source folders and no prepared cache at the dataset root. The host creates immutable caches under `<output_root>/.feature-cache/`, stages them under `/content/nas-features/`, and writes results to `<output_root>/<run_name>/`. Allow space for the selected feature sets on local disk and Drive.
+### Prepare the complete feature cache locally
+
+Use the local `tinyml-tf` environment and run these commands from the repository root. The first command resolves the metadata beside the audio directory, checks clip identities, labels, folds, headers and file contents, then prepares or reuses the configured cache. It prints the path to the completed manifest. Neither command starts a study or imports TensorFlow.
+
+```sh
+conda activate tinyml-tf
+python run_nas.py prepare --dataset /Users/colin/sound_datasets/urbansound8k/audio --cache-dir communications/FeatureCache
+python run_nas.py package --cache-dir communications/FeatureCache/v1_1s_64_637eb8a83399d8eb30f09dda08fe51e9266fcfe915f3a607f5f97f8bfbda4df9 --output communications/portable-archives
+```
+
+For another dataset, pass the manifest's parent directory to `package`. Upload the generated ZIP with its original filename into `MyDrive/EmbeddedSystem/FeatureCache/`. An unpacked cache directory with its original name also works. Each archive contains train, validation and test float32 arrays, their label/fold/clip indices, the source inventory, and the normalization manifest. The portable fingerprint covers the audio content hashes, clip identities, split, preprocessing settings, seeds and cache schema. Separate checksums protect the actual cached bytes.
+
+In Colab, `feature_cache_dir` selects the persistent store and `local_cache_dir` defaults to `/content/feature-cache`. Keep one source dataset per store. The notebook's `prepare` and `run` cells validate and use the local staged arrays, including the same 200 representative training rows. A compatible cache can be used even when the raw audio path is unavailable. On a miss, supply `dataset_drive_path` with the UrbanSound8K root containing `metadata/UrbanSound8K.csv` and `audio/fold1/` through `fold10/`. An optional `raw_archive` setting points to a dataset ZIP; a sibling `UrbanSound8K.zip` is also detected. The host stages raw data on local disk before preprocessing and publishes the completed cache into the persistent store. Older caches without a portable source inventory require one rebuild. Study and worker files continue to use `<output_root>/<run_name>/`.
 
 ## Local proxy smoke test
 
@@ -28,7 +40,7 @@ For real data on a local host, copy the smoke YAML, set `local_dataset_path` and
 
 ## Data, model, and objectives
 
-The frontend averages channels, resamples to 16 kHz, and takes a one-second crop. CREST's per-clip seed (1337) selects three fixed training crops. Evaluation uses the center crop. Short clips receive symmetric zero padding. Librosa computes centered 512-point FFTs with 400-sample Hann windows and 160-sample hops, Slaney mel filters from 0–8 kHz, power 2 and natural log with a 1e-6 floor. This gives 101 time frames in software. Per-bin means and standard deviations use all expanded training crops from folds 1–8. Validation uses fold 9, and test uses fold 10. Cache identity includes source WAV contents, labels, folds, frontend settings and preprocessing versions. Cache loading checks file hashes, dtype, shape, crop membership and class mapping. Existing incompatible caches retain their own version. A rejected or damaged cache can be rebuilt in a new revision.
+The frontend averages channels, resamples to 16 kHz, and takes a one-second crop. CREST's per-clip seed (1337) selects three fixed training crops. Evaluation uses the center crop. Short clips receive symmetric zero padding. Librosa computes centered 512-point FFTs with 400-sample Hann windows and 160-sample hops, Slaney mel filters from 0–8 kHz, power 2 and natural log with a 1e-6 floor. This gives 101 time frames in software. Per-bin means and standard deviations use all expanded training crops from folds 1–8. Validation uses fold 9, and test uses fold 10. Cache identity includes source WAV contents, labels, folds, frontend settings and cache format version. Cache loading checks file hashes, dtype, shape, crop membership and class mapping. Existing incompatible caches retain their own version. A rejected or damaged cache can be rebuilt in a new revision.
 
 Each of three stages selects its block count, SC/DW/IR2/IR4 operator, time–frequency kernel and output width. Pooling follows the first two stages. An inverted residual adds the input when shapes match. Global average pooling and a ten-class softmax finish the graph. MAC counts include convolution, depthwise convolution, pointwise convolution and dense products for batch one. Parameter counts use Keras `count_params()`, including batch normalization state.
 
