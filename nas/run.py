@@ -5,6 +5,9 @@ import hashlib
 import json
 import time
 import uuid
+import warnings
+import tensorflow as tf
+from quantization.validate_int8 import TFLiteRunner
 from pathlib import Path
 
 import yaml
@@ -142,6 +145,16 @@ def reconcile(report, store, folder, schedule, cfg):
     return history
 
 
+def check_input(folder, fingerprint, tensor):
+    path = folder / f"input_reference_{fingerprint}.json"
+    if not path.exists():
+        write_json(path, tensor)
+    reference = json.loads(path.read_text())
+    if any(reference[k] != tensor[k] for k in ("scale", "zero_point")):
+        warnings.warn(f"Input quantization differs from {path}: {tensor}", RuntimeWarning)
+    return reference
+
+
 def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
     env, app = cfg["environment"], cfg["application"]
     params = entry["params"]
@@ -169,6 +182,7 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
         class_order=list(CLASS_NAMES),
         frontend_fingerprint=digest(spec),
         cache_fingerprint=ds["fingerprint"],
+        feature_manifest=f"features_{mel}/manifest.json",
         frontend=spec,
         normalization_mean=ds["manifest"]["mean"],
         normalization_std=ds["manifest"]["std"],
@@ -179,7 +193,7 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
     try:
         model = build(shape, stages, cfg["training"]["training_seed"])
         request.update(MACs=macs(model), params=model.count_params())
-        samples = representative(ds, cfg["quantization"]["representative_samples"])
+        samples = ds["calibration"]
         content, runner = export(model, samples)
         info = runner.metadata()
         peak = activation_peak(runner)
@@ -189,6 +203,15 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
         request.update(
             dummy_sha256=hashlib.sha256(content).hexdigest(),
             estimated_ram_bytes=ram,
+            input_shape=info["input"]["shape"],
+            input_dtype=info["input"]["dtype"],
+            input_reference=check_input(folder, ds["fingerprint"], info["input"]),
+            dense_flag_supported=runner.dense_flag_supported,
+            dense_weight_quantization=runner.dense_weights,
+            tensorflow_version=tf.__version__,
+            calibration_samples=len(samples),
+            calibration_sha256=ds["calibration_sha256"],
+            trained_input_metadata=f"{base}_{request['attempt_id']}_trained_input.json",
             operators=info["operators"],
             activation_peak_bytes=peak,
             weights_estimate_bytes=weights,
@@ -305,6 +328,20 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
             settle,
             record_training,
         )
+    if stats["training_status"] == "completed":
+        trained = TFLiteRunner(model_path=trained_path, require_int8=True).metadata()["input"]
+        reference = check_input(folder, ds["fingerprint"], trained)
+        write_json(
+            folder / request["trained_input_metadata"],
+            dict(
+                run_id=report.run_id,
+                trial_num=number,
+                attempt_id=request["attempt_id"],
+                model_sha256=sha(trained_path),
+                input=trained,
+                input_reference=reference,
+            ),
+        )
     measured = settle(ended)
     valid = feasible(measured, cfg) and stats["training_status"] == "completed"
     final = {
@@ -332,6 +369,13 @@ def run(cfg):
     with lock(folder / ".host.lock", blocking=False):
         data = datasets(cfg)
         report = Report(folder, setup(folder, cfg, data))
+        for mel, ds in data.items():
+            shared = folder / f"features_{mel}"
+            shared.mkdir(exist_ok=True)
+            write_json(shared / "manifest.json", ds["manifest"])
+            print(f"Shared manifest: {(shared / 'manifest.json').resolve()}", flush=True)
+            ds["calibration"] = representative(ds, cfg["quantization"]["representative_samples"])
+            ds["calibration_sha256"] = hashlib.sha256(ds["calibration"].tobytes()).hexdigest()
         order = search.schedule(cfg)
         store = folder / "optuna_history.json"
         history = reconcile(report, store, folder, order, cfg)

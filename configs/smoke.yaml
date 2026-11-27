@@ -1,11 +1,9 @@
 environment:
   host: local
   run_name: smoke_nas
-  local_dataset_path: communications/.smoke-audio
+  local_dataset_path: communications/.smoke-audio-200
   trials: 4
   n_startup_trials: 3
 training:
   epochs: 2
   batch_size: 8
-quantization:
-  representative_samples: 4

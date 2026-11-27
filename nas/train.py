@@ -52,7 +52,16 @@ def train(
     completed = dict(
         training_status="completed", skipped=0, epochs=0, training_time_s=0, training_cache_hit=0
     )
-    key = digest([initial["architecture_id"], data["fingerprint"], t, cfg["quantization"]])
+    key = digest(
+        [
+            "dense-per-tensor-v1",
+            data["calibration_sha256"],
+            initial["architecture_id"],
+            data["fingerprint"],
+            t,
+            cfg["quantization"],
+        ]
+    )
     path = cache_dir / f"{key}.zip"
     status = dict(completed)
 

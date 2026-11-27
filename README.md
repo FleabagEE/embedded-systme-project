@@ -1,16 +1,16 @@
 # Platform-aware audio NAS
 
-Search UrbanSound8K architectures and target boards with two objectives, validation INT8 macro-F1 and energy per one-second release. The default search covers 221,184 architectures and 663,552 architecture–platform pairs. One host runs the configured trial budget sequentially. Both local and Colab use `run_nas.py` and the settings in `configs/nas.yaml`.
+Search UrbanSound8K architectures and target boards with two objectives, validation INT8 macro-F1 and energy per one-second release. The default search covers 110,592 architectures and 331,776 architecture–platform pairs. One host runs the configured trial budget sequentially. Both local and Colab use `run_nas.py` and the settings in `configs/nas.yaml`.
 
 ## Colab
 
 Open `run_nas.ipynb` in a Python 3.11 or 3.12 Colab runtime. Set the checkout, run name, dataset path, and search overrides in its first code cell. The checkout on `crest_integration` must contain this implementation. The remaining cells mount Drive, check out the branch, install the pinned environment, print versions, prepare both caches, and run or resume the search. Colab uses its runtime Python inside an isolated environment. Python 3.12 uses the legacy Keras API with TensorFlow 2.19.1.
 
-The dataset needs `metadata/UrbanSound8K.csv` and `audio/fold1/` through `audio/fold10/`. The initial Drive inspection found those source folders and no prepared cache at the dataset root. The host creates immutable caches under `<output_root>/.feature-cache/`, stages them under `/content/nas-features/`, and writes results to `<output_root>/<run_name>/`. Allow space for both feature sets on local disk and Drive.
+The dataset needs `metadata/UrbanSound8K.csv` and `audio/fold1/` through `audio/fold10/`. The initial Drive inspection found those source folders and no prepared cache at the dataset root. The host creates immutable caches under `<output_root>/.feature-cache/`, stages them under `/content/nas-features/`, and writes results to `<output_root>/<run_name>/`. Allow space for the selected feature sets on local disk and Drive.
 
 ## Local proxy smoke test
 
-Use Python 3.11 in the `tinyml-tf` environment. The fixture command generates 30 short WAV files across all ten folds. Run it once for a fresh fixture directory. The smoke search uses actual feature extraction, optimization, INT8 conversion, and interpreter evaluation. Its synthetic audio and proxy measurements serve as software tests.
+Use Python 3.11 in the `tinyml-tf` environment. The fixture command generates 100 short WAV files across all ten folds. Run it once for a fresh fixture directory. The smoke search uses actual feature extraction, optimization, INT8 conversion, and interpreter evaluation. Its synthetic audio and proxy measurements serve as software tests.
 
 ```sh
 conda activate tinyml-tf
@@ -32,7 +32,7 @@ The frontend averages channels, resamples to 16 kHz, and takes a one-second crop
 
 Each of three stages selects its block count, SC/DW/IR2/IR4 operator, time–frequency kernel and output width. Pooling follows the first two stages. An inverted residual adds the input when shapes match. Global average pooling and a ten-class softmax finish the graph. MAC counts include convolution, depthwise convolution, pointwise convolution and dense products for batch one. Parameter counts use Keras `count_params()`, including batch normalization state.
 
-The host exports a fixed-batch INT8 dummy, publishes its SHA256 and tensor contract, then trains the same initialization. Calibration uses the first crop of distinct training clips in deterministic class round-robin order for both exports. Validation loss selects the checkpoint. The trained TFLite interpreter produces validation F1 and accuracy and, by default, test accuracy and macro-F1. F1 averages over all ten classes with zero for an undefined class score. Test metrics are reported after training.
+The host exports a fixed-batch INT8 dummy, publishes its SHA256 and tensor contract, then trains the same initialization. Both exports use the same 200 normalized training rows in deterministic class round-robin order, taking first crops before subsequent crop variants. Validation loss selects the checkpoint. The trained TFLite interpreter produces validation F1 and accuracy and, by default, test accuracy and macro-F1. F1 averages over all ten classes with zero for an undefined class score. Test metrics are reported after training.
 
 Joint search samples the board. Separate search assigns each board its own study, splitting the same total budget with any remainder in configured board order. Constrained multiobjective TPE uses Optuna 4.5.0 with multivariate categorical sampling. Random uses the same objectives and validity flag. An invalid trial returns F1 zero and penalty energy `max(platform_power_mw) * S_s * (2 + estimated_RAM_bytes / board_reference_bytes)`. Raw measured fields and completed validation/test metrics remain in their own columns.
 

@@ -17,7 +17,7 @@ def create(root):
         writer = csv.writer(f)
         writer.writerow(["slice_file_name", "fold", "classID", "class"])
         for label, name in enumerate(CLASS_NAMES):
-            for fold in (1 + label % 8, 9, 10):
+            for fold in range(1, 11):
                 folder = root / "audio" / f"fold{fold}"
                 folder.mkdir(parents=True, exist_ok=True)
                 clip = f"fixture_{fold}_{label}.wav"

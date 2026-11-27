@@ -164,13 +164,30 @@ class Integration(unittest.TestCase):
         cls.datapatch = patch("nas.data.ROOT", cls.root)
         cls.datapatch.start()
         cls.addClassCleanup(cls.datapatch.stop)
+        cls.cfg["search"]["mel_bins"] = [64, 128]
         cls.data = datasets(cls.cfg)
+
+    def test_hardware_calibration(self):
+        from nas.run import check_input
+
+        ds = self.data[64]
+        samples = representative(ds, 200)
+        self.assertEqual(len(samples), 200)
+        np.testing.assert_array_equal(samples, representative(ds, 200))
+        self.assertEqual(ds["fingerprint"], ds["manifest"]["cache_fingerprint"])
+        tensor = dict(scale=0.125, zero_point=-2, shape=[1, 101, 64, 1], dtype="int8")
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            check_input(folder, ds["fingerprint"], tensor)
+            with self.assertWarns(RuntimeWarning):
+                original = check_input(folder, ds["fingerprint"], dict(tensor, zero_point=1))
+            self.assertEqual(original, tensor)
 
     def test_cache_and_graphs(self):
         for mel, data in self.data.items():
             with self.subTest(mel=mel):
                 x, y = data["train"]
-                self.assertEqual(x.shape, (30, 101, mel, 1))
+                self.assertEqual(x.shape, (240, 101, mel, 1))
                 self.assertEqual(x.dtype, np.float32)
                 self.assertEqual(set(y), set(range(10)))
                 self.assertTrue(np.allclose(x.mean((0, 1)), 0, atol=2e-4))

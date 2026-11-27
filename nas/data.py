@@ -173,7 +173,7 @@ def build(folder, root, records, spec, source_hash):
     mean, std = mean.astype("float32"), np.sqrt(var).astype("float32")
     for x in arrays.values():
         for i in range(0, len(x), 64):
-            x[i : i + 64, ..., 0] = (x[i : i + 64, ..., 0] - mean) / (std + 1e-8)
+            x[i : i + 64, ..., 0] = (x[i : i + 64, ..., 0] - mean) / (std + spec["epsilon"])
         x.flush()
     manifest = dict(
         frontend=spec,
@@ -182,7 +182,20 @@ def build(folder, root, records, spec, source_hash):
         std=std.tolist(),
         files={p.name: sha(p) for p in folder.iterdir()},
     )
+    manifest.update(manifest_metadata(manifest))
     (folder / "manifest.json").write_text(json.dumps(manifest, allow_nan=False))
+
+
+def manifest_metadata(manifest):
+    core = {k: manifest[k] for k in ("frontend", "dataset_sha256", "mean", "std", "files")}
+    return dict(
+        cache_fingerprint=digest(core),
+        feature_layout="NHWC",
+        normalization_formula="(log_mel - mean) / (std + epsilon)",
+        epsilon=manifest["frontend"]["epsilon"],
+        std_clipping=None,
+        statistics_split="train",
+    )
 
 
 def load(folder, spec, source_hash, records):
@@ -197,7 +210,10 @@ def load(folder, spec, source_hash, records):
             or (key == "std" and (v < 0).any())
         ):
             raise ValueError("Invalid normalization stats")
-    data = {"fingerprint": digest(manifest), "manifest": manifest}
+    metadata = manifest_metadata(manifest)
+    if any(manifest.get(k, "missing") != v for k, v in metadata.items()):
+        raise ValueError("Cache manifest requires updated hardware metadata")
+    data = {"fingerprint": metadata["cache_fingerprint"], "manifest": manifest}
     for split in FOLDS:
         rows = members(records, split)
         for file in (f"{split}.npy", f"{split}_index.npz"):
@@ -263,7 +279,7 @@ def datasets(cfg):
                 print(f"Rejected immutable cache {local}: {exc}", flush=True)
                 revision += 1
         print(
-            f"Verified {mel}-mel cache {local}, train shape {result[mel]['train'][0].shape}",
+            f"Verified {mel}-mel manifest {(folder / 'manifest.json').resolve()}, train shape {result[mel]['train'][0].shape}",
             flush=True,
         )
     return result

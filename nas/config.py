@@ -81,6 +81,7 @@ def load_config(path):
     ]:
         for key in keys:
             require(type(group[key]) is int and group[key] > 0, key)
+    require(q["representative_samples"] == 200, "representative_samples must be 200")
     for group, key in [(t, "patience"), (e, "sampler_seed"), (t, "training_seed")]:
         require(type(group[key]) is int and 0 <= group[key] < 2**32, key)
     for group, key in [(e, "measurement_timeout_s"), (e, "poll_interval_s"), (t, "learning_rate")]:
@@ -103,7 +104,7 @@ def load_config(path):
         )
 
     for key in ("platforms", "mel_bins", "blocks_per_stage", "conv_types", "kernels"):
-        require(subset(s[key], default["search"][key]), key)
+        require(subset(s[key], ([64, 128] if key == "mel_bins" else default["search"][key])), key)
     require(
         len(s["widths_by_stage"]) == 3
         and all(

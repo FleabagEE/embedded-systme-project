@@ -64,6 +64,16 @@ Host also keeps search state and training cache; hardware should ignore them. Do
 
 The actual model/JSON defines shape and quantization. Example MACs/parameters/quantization above are placeholders. Do not hardcode 101 frames or 64 mel; verify actual frontend. Kernel axes are time then frequency. Stage types are SC=Conv2D, DW=depthwise+pointwise, IR2/IR4=inverted residual with expansion factor 2/4. Verify your runtime supports these operators, including ADD residual, max pool, global average pool and softmax.
 
+### Frontend and INT8 input contract
+
+The current board frontend uses 64 mel bins. Resolve the request's `feature_manifest` relative to the run directory (normally `features_64/manifest.json`). Check the manifest's `cache_fingerprint` against the request. The manifest contains the complete frontend settings, fold split, class order, source fingerprint, cache file checksums, and float32 per-bin `mean` and `std` arrays computed over all time frames of the training-fold log-mel crops before standardization. For each frame and mel bin, compute `(log_mel - mean[bin]) / (std[bin] + epsilon)`. The epsilon is 1e-8 and `std_clipping: null` indicates that the denominator uses the recorded standard deviation plus epsilon directly. Arrange features in NHWC order with time before mel.
+
+For the dummy model use `input_dtype`, `input_shape`, and `input_quantization.scale` and `zero_point` from the immutable request. Quantize normalized values using `clip(round_to_nearest_even(value / scale) + zero_point, -128, 127)`. The host reads these fields from the allocated interpreter. It calibrates each model with the same 200 training rows for that cache and records their byte digest as `calibration_sha256`. A run retains the first input parameters for each cache as `input_reference` and warns on scale or zero-point drift. Always use the parameters of the model being invoked.
+
+For trained-model comparison read the attempt-specific file named by `trained_input_metadata` after training completes. Match its attempt ID and model SHA256 before using its `input` parameters. This file can be absent for canceled or pending training. Only the dummy request triggers measurement. `dense_flag_supported` records converter support for the Dense-only switch. The host verifies that each FullyConnected INT8 weight tensor has one positive scale and one zero point equal to zero. Convolutions retain the converter's per-channel quantization.
+
+The [hardware integration sample](deployment/sample_64/trial_001_config.json) ships with its [dummy INT8 model](deployment/sample_64/trial_001_dummy.tflite) and [64-mel manifest](deployment/sample_64/features_64/manifest.json). The sample uses generated audio for a reproducible interface test. For a deployment run, load the manifest and input parameters from that run's request.
+
 ## 4. Measurement definition and units
 
 | Field | Required meaning |

@@ -28,7 +28,7 @@ environment:
   hil_timeout_resume_coordinated: false
 search:
   platforms: [RP2040, ESP32-S3, Pi4]
-  mel_bins: [64, 128]
+  mel_bins: [64]
   depth: 3
   blocks_per_stage: [1, 2]
   conv_types: [SC, DW, IR2, IR4]

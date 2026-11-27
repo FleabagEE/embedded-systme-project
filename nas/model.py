@@ -58,8 +58,14 @@ def macs(model):
 def representative(data, count):
     x, y = data["train"]
     # Round-robin over classes and use one variant per clip for calibration.
-    groups = [list(np.flatnonzero(y[::3] == label) * 3) for label in range(10)]
-    indices = [g[i] for i in range(max(map(len, groups))) for g in groups if i < len(g)]
+    if len(y) < count:
+        raise ValueError(f"Calibration requires {count} distinct training rows, found {len(y)}")
+    indices = []
+    for variant in range(3):
+        groups = [np.flatnonzero(y[variant::3] == label) * 3 + variant for label in range(10)]
+        indices.extend(g[i] for i in range(max(map(len, groups))) for g in groups if i < len(g))
+        if len(indices) >= count:
+            break
     return x[indices[:count]]
 
 
@@ -74,8 +80,14 @@ def export(model, samples):
     converter.representative_dataset = lambda: ([sample[None]] for sample in samples)
     converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
     converter.inference_input_type = converter.inference_output_type = tf.int8
+    flag = "_experimental_disable_per_channel_quantization_for_dense_layers"
+    supported = hasattr(converter, flag)
+    if supported:
+        converter._experimental_disable_per_channel_quantization_for_dense_layers = True
     content = converter.convert()
     runner = TFLiteRunner(model_content=content, require_int8=True)
+    runner.dense_flag_supported = supported
+    runner.dense_weights = dense_quantization(runner)
     info = runner.metadata()
     if info["input"]["shape"] != [1, *samples.shape[1:]] or info["output"]["shape"] != [1, 10]:
         raise ValueError("TFLite shape mismatch")
@@ -98,6 +110,37 @@ def export(model, samples):
         raise ValueError(f"Unexpected operators: {info['operators']}")
     runner(samples[:1])
     return content, runner
+
+
+def dense_quantization(runner):
+    interpreter = runner.interpreter
+    tensors = {t["index"]: t for t in interpreter.get_tensor_details()}
+    weights = []
+    for op in interpreter._get_ops_details():
+        if op["op_name"] == "FULLY_CONNECTED":
+            tensor = tensors[int(op["inputs"][1])]
+            q = tensor["quantization_parameters"]
+            scales, zeros = q["scales"].tolist(), q["zero_points"].tolist()
+            if (
+                tensor["dtype"] != np.int8
+                or len(scales) != 1
+                or zeros != [0]
+                or not np.isfinite(scales[0])
+                or scales[0] <= 0
+            ):
+                raise ValueError(
+                    f"Incompatible FullyConnected weight quantization: {scales}, {zeros}"
+                )
+            weights.append(
+                dict(
+                    scales=scales,
+                    zero_points=zeros,
+                    quantized_dimension=int(q["quantized_dimension"]),
+                )
+            )
+    if not weights:
+        raise ValueError("Missing FullyConnected weights")
+    return weights
 
 
 def activation_peak(runner):
