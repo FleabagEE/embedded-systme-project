@@ -111,7 +111,7 @@ class Contract(unittest.TestCase):
         path = self.folder / "settings.yaml"
         for override in (
             {"application": {"L_s": 2}},
-            {"environment": {"measurement": "HIL"}},
+            {"environment": {"measurement": "HIL"}, "search": {"mel_bins": [128]}},
             {"search": {"mel_bins": [40]}},
             {"environment": {"run_name": "../other"}},
             {"training": {"online_augmentation": True}},
@@ -119,6 +119,13 @@ class Contract(unittest.TestCase):
             path.write_text(yaml.safe_dump(override))
             with self.assertRaises(ValueError):
                 load_config(path)
+        path.write_text(yaml.safe_dump({"environment": {"measurement": "HIL"}}))
+        cfg = load_config(path)
+        with self.assertRaisesRegex(ValueError, "hil_frontend_confirmed"):
+            run(cfg)
+        cfg["environment"]["hil_frontend_confirmed"] = True
+        with self.assertRaisesRegex(ValueError, "hil_timeout_resume_coordinated"):
+            run(cfg)
         path.write_text(
             yaml.safe_dump(
                 {
@@ -260,6 +267,15 @@ class Integration(unittest.TestCase):
             ):
                 run(cfg)
             req = json.loads((folder / "trial_001_config.json").read_text())
+            from nas.run import attempt
+
+            def stop_before_second(*args):
+                if args[6] == 2:
+                    raise KeyboardInterrupt()
+                return attempt(*args)
+
+            with patch("nas.run.attempt", stop_before_second), self.assertRaises(KeyboardInterrupt):
+                run(cfg)
             run(cfg)
             new = json.loads((folder / "trial_001_config.json").read_text())
             self.assertNotEqual(req["attempt_id"], new["attempt_id"])
@@ -273,6 +289,16 @@ class Integration(unittest.TestCase):
             self.assertTrue(rows[0]["test_accuracy"])
             self.assertEqual(rows[0]["objective_energy_mj"], rows[0]["penalty_energy_mj"])
             self.assertNotEqual(rows[0]["objective_energy_mj"], rows[0]["energy_mj"])
+            log = (folder / "nas.log").read_text()
+            self.assertIn("Resume=True finalized=0/3 starting_trial=1", log)
+            self.assertIn("Resume=True finalized=1/3 starting_trial=2", log)
+            self.assertIn("Progress 3/3 (100.0%)", log)
+            self.assertIn("[Trial 001/003][Epoch 01/02]", log)
+            for row in rows:
+                self.assertIn(
+                    f"objective_f1={row['objective_f1']} objective_energy_mj={row['objective_energy_mj']}",
+                    log,
+                )
             journal = folder / "optuna_history.json"
             original = json.loads(journal.read_text())
             self.assertEqual(len(original["trials"]), 3)
@@ -336,6 +362,10 @@ class Integration(unittest.TestCase):
             run(cfg)
         with (folder / "report.csv").open() as f:
             rows = list(csv.DictReader(f))
+        log = (folder / "nas.log").read_text()
+        self.assertIn("Waiting for hardware", log)
+        self.assertIn("reason=timeout", log)
+        self.assertIn("HW=PENDING", log)
         for row in rows:
             self.assertEqual(row["measurement_failure_reason"], "timeout")
             self.assertEqual(row["energy_mj"], "")
@@ -479,6 +509,7 @@ class Integration(unittest.TestCase):
             (row["epochs"], row["skipped"], row["training_status"]), ("1", "1", "canceled")
         )
         self.assertEqual(row["test_accuracy"], "")
+        self.assertIn("Hardware stopped training after 1 epochs", (folder / "nas.log").read_text())
         self.assertFalse((folder / "trial_001_trained.tflite").exists())
 
 

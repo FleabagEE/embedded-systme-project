@@ -15,6 +15,7 @@ import librosa
 import numpy as np
 import soundfile as sf
 
+from .progress import event
 from .config import ROOT, digest
 
 CLASS_NAMES = (
@@ -161,7 +162,7 @@ def build(folder, root, records, spec, source_hash):
                     x[i, :, :, 0] = extract(wave, mel)
                     i += 1
                     if i % 1000 == 0 or i == len(rows):
-                        print(f"{split}: {i}/{len(rows)} feature rows", flush=True)
+                        event(f"{split}: {i}/{len(rows)} feature rows")
         np.savez(
             folder / f"{split}_index.npz",
             clip_ids=[r[0] for r in rows],
@@ -314,7 +315,7 @@ def stage_cache(source, target, spec, identity):
         try:
             return read_cache(target, spec, identity)
         except CACHE_ERRORS as exc:
-            print(f"Rejected {target}: {exc}", flush=True)
+            event(f"Rejected {target}: {exc}")
             index += 1
             target = target.parent / f"{source.stem}-restaged-{index}"
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
@@ -361,9 +362,9 @@ def datasets(cfg):
     records = root = None
     if not colab:
         root = dataset_root(ROOT / env["local_dataset_path"])
-        print(f"Checking metadata, audio headers and hashes at {root}", flush=True)
+        event(f"Checking metadata, audio headers and hashes at {root}")
         records = inventory(root)
-        print(f"Validated {len(records)} clips at {root}", flush=True)
+        event(f"Validated {len(records)} clips at {root}")
     identity = digest(records) if records else None
     result = {}
     with tempfile.TemporaryDirectory(dir=local) as scratch:
@@ -384,7 +385,7 @@ def datasets(cfg):
                         else read_cache(source, spec, identity)
                     )
                 except CACHE_ERRORS as exc:
-                    print(f"Cannot reuse {source}: {exc}", flush=True)
+                    event(f"Cannot reuse {source}: {exc}")
                     continue
                 if data and found["fingerprint"] != data["fingerprint"]:
                     raise ValueError(
@@ -393,8 +394,9 @@ def datasets(cfg):
                 data = found
                 if identity:
                     break
+            cache_hit = data is not None
             if data is None:
-                print(f"No validated {mel}-mel cache in {store}. Preparing locally.", flush=True)
+                event(f"No validated {mel}-mel cache in {store}. Preparing locally.")
                 if root is None:
                     raw = Path(scratch) / "raw"
                     raw_path = Path(env["dataset_drive_path"])
@@ -404,7 +406,7 @@ def datasets(cfg):
                         else raw_path.with_suffix(".zip")
                     )
                     if archive_path.is_file():
-                        print(f"Staging raw archive {archive_path}", flush=True)
+                        event(f"Staging raw archive {archive_path}")
                         local_archive = Path(scratch) / "audio.zip"
                         shutil.copyfile(archive_path, local_archive)
                         with ZipFile(local_archive) as archive:
@@ -437,11 +439,11 @@ def datasets(cfg):
                 staged.rename(local / folder.name)
                 data = read_cache(local / folder.name, spec, identity)
             identity = data["manifest"]["dataset_sha256"]
+            data["cache_hit"] = cache_hit
             result[mel] = data
             folder = data["folder"]
             size = sum((folder / name).stat().st_size for name in CACHE_FILES)
-            print(
-                f"Cache ready: {folder.resolve() / 'manifest.json'} ({size:,} bytes, {time.monotonic() - started:.1f}s); persistent directory: {store}",
-                flush=True,
+            event(
+                f"Cache ready: {folder.resolve() / 'manifest.json'} ({size:,} bytes, {time.monotonic() - started:.1f}s); persistent directory: {store}"
             )
     return result

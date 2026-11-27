@@ -146,12 +146,17 @@ class Report:
             raise Conflict("Obsolete or invalid measurement commit")
         return self.change(int(row["trial_num"]), row, {**row, **fields(updates)})
 
-    def wait(self, initial, deadline, poll):
+    def wait(self, initial, deadline, poll, progress=None):
+        next_update = 0
         while True:
             row = self.active(initial)
             if row["measurement_status"] != "pending":
                 return row
             remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            if progress and now >= next_update:
+                progress(max(0, remaining))
+                next_update = now + 10
             if remaining <= 0:
                 try:
                     return self.measurement(
@@ -163,30 +168,40 @@ class Report:
                     if row["measurement_status"] in TERMINAL:
                         return row
                     raise
-            time.sleep(min(remaining, poll))
+            time.sleep(min(remaining, poll, 10) if progress else min(remaining, poll))
 
 
-def feasible(row, cfg):
-    if row["measurement_status"] != "valid" or row["RAM_pass"] != "1":
-        return False
+def constraint_failure(row, cfg):
+    if row["measurement_status"] != "valid":
+        return row["measurement_failure_reason"] or row["measurement_status"]
+    if row["RAM_pass"] != "1":
+        return "RAM_pass must be 1"
     try:
         front, infer, latency, energy = [
             float(row[k])
             for k in ("logmel_latency_ms", "inference_latency_ms", "latency_ms", "energy_mj")
         ]
-    except (TypeError, ValueError):
-        return False
+    except (TypeError, ValueError) as exc:
+        return f"Missing or invalid latency/energy: {exc}"
     limit = cfg["application"]["energy_limit_mj"]
     sources = (
         {"proxy"} if cfg["environment"]["measurement"] == "proxy" else {"measured", "estimated"}
     )
-    return (
-        row["energy_source"] in sources
-        and all(math.isfinite(v) and v >= 0 for v in (front, infer, latency, energy))
-        and math.isclose(front + infer, latency, rel_tol=1e-5, abs_tol=0.01)
-        and latency <= float(row["S_s"]) * 1000
-        and (limit is None or energy <= limit)
-    )
+    if row["energy_source"] not in sources:
+        return "invalid energy_source"
+    if not all(math.isfinite(v) and v >= 0 for v in (front, infer, latency, energy)):
+        return "latency and energy must be finite and nonnegative"
+    if not math.isclose(front + infer, latency, rel_tol=1e-5, abs_tol=0.01):
+        return "latency_ms differs from frontend + inference"
+    if latency > float(row["S_s"]) * 1000:
+        return "latency exceeds stride"
+    if limit is not None and energy > limit:
+        return f"energy exceeds {limit} mJ"
+    return ""
+
+
+def feasible(row, cfg):
+    return not constraint_failure(row, cfg)
 
 
 def verify_outcome(row, cfg):

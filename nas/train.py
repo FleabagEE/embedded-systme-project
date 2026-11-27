@@ -11,10 +11,11 @@ import tensorflow as tf
 
 from .config import digest
 from .model import export, metrics
+from .progress import logger, trial_label
 from .protocol import Conflict, atomic, feasible
 
 
-def cache_read(path, key, test):
+def cache_read(path, key, test, label):
     try:
         with zipfile.ZipFile(path) as cache:
             model = cache.read("trained.tflite")
@@ -32,7 +33,7 @@ def cache_read(path, key, test):
             raise ValueError("Invalid cache contents")
         return model, values
     except (OSError, KeyError, TypeError, ValueError, zipfile.BadZipFile) as exc:
-        print(f"Training cache miss: {exc}", flush=True)
+        logger.warning("%s Training cache MISS: %s", label, exc)
         return None
 
 
@@ -65,20 +66,25 @@ def train(
     path = cache_dir / f"{key}.zip"
     status = dict(completed)
 
-    def cancel():
-        row = observed()
+    label = trial_label(initial["trial_num"], e["trials"])
+
+    def cancel(row):
         return (
             e["skip_training"] and row["measurement_status"] != "pending" and not feasible(row, cfg)
         )
 
-    if cancel():
+    if cancel(observed()):
+        logger.info("%s Hardware stopped training before epoch 1; training cache bypassed", label)
         return dict(status, skipped=1, training_status="skipped"), time.monotonic()
     if e["training_cache"] and path.exists():
-        cached = cache_read(path, key, t["test_every_trial"])
+        cached = cache_read(path, key, t["test_every_trial"], label)
         if cached:
+            logger.info("%s Training cache HIT", label)
             content, values = cached
             atomic(trained_path, content)
             return dict(status, training_cache_hit=1, **values), time.monotonic()
+
+    logger.info("%s Training cache %s", label, "MISS" if e["training_cache"] else "disabled")
 
     def batch(split):
         x, y = data[split]
@@ -99,16 +105,28 @@ def train(
         )
 
         class Boundary(tf.keras.callbacks.Callback):
+            def on_epoch_begin(self, epoch, logs=None):
+                self.started = time.monotonic()
+
             def on_epoch_end(self, epoch, logs=None):
                 status["epochs"] = epoch + 1
-                if cancel():
+                elapsed = time.monotonic() - self.started
+                row = observed()
+                logger.info(
+                    "%s[Epoch %02d/%02d] %.1fs | Loss=%.4f | Acc=%.4f | ValLoss=%.4f | ValAcc=%.4f | HW=%s",
+                    label,
+                    epoch + 1,
+                    t["epochs"],
+                    elapsed,
+                    logs["loss"],
+                    logs["accuracy"],
+                    logs["val_loss"],
+                    logs["val_accuracy"],
+                    row["measurement_status"].upper(),
+                )
+                if cancel(row):
                     self.model.stop_training = True
                     status.update(skipped=1, training_status="canceled")
-                print(
-                    f"epoch {epoch + 1} loss={logs['loss']:.4f} val_accuracy={logs['val_accuracy']:.4f} "
-                    f"elapsed={time.monotonic() - started:.2f}s",
-                    flush=True,
-                )
 
         early = tf.keras.callbacks.EarlyStopping(
             monitor=t["monitor"], patience=t["patience"], restore_best_weights=True
@@ -128,14 +146,19 @@ def train(
             status["training_time_s"] = ended - started
             record_training(status["training_time_s"])
         if status["skipped"]:
-            print("Training canceled by hardware")
+            logger.info("%s Hardware stopped training after %d epochs", label, status["epochs"])
             return status, ended
+        logger.info(
+            "%s %s after %d epochs",
+            label,
+            "Validation patience reached" if early.stopped_epoch else "Epoch budget reached",
+            status["epochs"],
+        )
         training_ended(ended)
         # TF 2.15 also needs restoration when max_epochs wins over patience.
         if early.best_weights is None:
             raise ValueError("No finite validation checkpoint")
         model.set_weights(early.best_weights)
-        print("Stopped on validation patience" if early.stopped_epoch else "Reached epoch budget")
         val_fp = float(model.evaluate(val_ds, verbose=0, return_dict=True)["accuracy"])
         content, runner = export(model, samples)
         val_acc, f1 = metrics(runner, data["val"])
@@ -145,7 +168,7 @@ def train(
         if not all(math.isfinite(v) and 0 <= v <= 1 for v in values.values()):
             raise ValueError("Non-finite training metrics")
         atomic(trained_path, content)
-        print(f"Exported {trained_path.name}", flush=True)
+        logger.info("%s Exported %s", label, trained_path.name)
         if e["training_cache"]:
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w") as cache:

@@ -32,13 +32,19 @@ def board_value(mapping, board, mel):
 def load_config(path, environment_overrides=None):
     default = yaml.safe_load(DEFAULTS.read_text())
     cfg = copy.deepcopy(default)
-    for section, fields in yaml.safe_load(Path(path).read_text()).items():
-        if (
-            section not in cfg
-            or not isinstance(fields, dict)
-            or fields.keys() - cfg[section].keys()
-        ):
-            raise ValueError(f"Unknown config section or setting in {section}")
+    supplied = yaml.safe_load(Path(path).read_text())
+    if not isinstance(supplied, dict):
+        raise ValueError("Settings must be a YAML mapping; see configs/nas.yaml")
+    for section, fields in supplied.items():
+        if section not in cfg:
+            raise ValueError(f"Unknown section {section!r}; choose from {list(cfg)}")
+        if not isinstance(fields, dict):
+            raise ValueError(f"{section} must contain a mapping of named settings")
+        unknown = fields.keys() - cfg[section].keys()
+        if unknown:
+            raise ValueError(
+                f"Unknown fields in {section}: {unknown}; see configs/nas.yaml for supported names"
+            )
         cfg[section].update(fields)
     if environment_overrides:
         cfg["environment"].update(environment_overrides)
@@ -49,7 +55,13 @@ def load_config(path, environment_overrides=None):
 
     def require(condition, field):
         if not condition:
-            raise ValueError(f"Unsupported or invalid setting: {field}")
+            for section, defaults in default.items():
+                if field in defaults:
+                    raise ValueError(
+                        f"Invalid {section}.{field}={cfg[section][field]!r}; "
+                        f"use a supported value (default {defaults[field]!r})"
+                    )
+            raise ValueError(field)
 
     def number(v, minimum=0):
         return type(v) in (float, int) and math.isfinite(v) and v >= minimum
@@ -58,7 +70,8 @@ def load_config(path, environment_overrides=None):
         for key, val in fields.items():
             if type(val) is bool:
                 require(type(cfg[section][key]) is bool, key)
-    require(all(number(a[k]) and a[k] == 1 for k in ("L_s", "S_s")), "L_s/S_s")
+    for key in ("L_s", "S_s"):
+        require(number(a[key]) and a[key] == 1, key)
     require(a["energy_limit_mj"] is None or number(a["energy_limit_mj"]), "energy_limit_mj")
     for key, choices in dict(
         host=("local", "colab"),
@@ -75,7 +88,10 @@ def load_config(path, environment_overrides=None):
     for key in (
         ("local_dataset_path",) if e["host"] == "local" else ("dataset_drive_path", "output_root")
     ):
-        require(isinstance(e[key], str) and e[key].strip(), key)
+        require(
+            isinstance(e[key], str) and e[key].strip(),
+            f"environment.{key}: provide a nonempty path for {e['host']} execution",
+        )
     for group, keys in [
         (e, ["trials", "n_startup_trials"]),
         (t, ["epochs", "batch_size"]),
@@ -88,14 +104,10 @@ def load_config(path, environment_overrides=None):
         require(type(group[key]) is int and 0 <= group[key] < 2**32, key)
     for group, key in [(e, "measurement_timeout_s"), (e, "poll_interval_s"), (t, "learning_rate")]:
         require(number(group[key]) and group[key] > 0, key)
-    require(q["mode"] == "int8_ptq" and s["depth"] == 3, "mode/depth")
-    require(
-        t["optimizer"] == "Adam"
-        and t["monitor"] == "val_loss"
-        and t["training_crops"] == 3
-        and not t["online_augmentation"],
-        "training policy",
-    )
+    require(q["mode"] == "int8_ptq", "mode")
+    require(s["depth"] == 3, "depth")
+    for key in ("optimizer", "monitor", "training_crops", "online_augmentation"):
+        require(t[key] == default["training"][key], key)
 
     def subset(values, allowed):
         return (
@@ -108,7 +120,8 @@ def load_config(path, environment_overrides=None):
     for key in ("platforms", "mel_bins", "blocks_per_stage", "conv_types", "kernels"):
         require(subset(s[key], ([64, 128] if key == "mel_bins" else default["search"][key])), key)
     require(
-        len(s["widths_by_stage"]) == 3
+        isinstance(s["widths_by_stage"], list)
+        and len(s["widths_by_stage"]) == 3
         and all(
             subset(v, allowed)
             for v, allowed in zip(s["widths_by_stage"], default["search"]["widths_by_stage"])
@@ -145,14 +158,26 @@ def load_config(path, environment_overrides=None):
         warnings.warn("Zero fixed runtime overhead is an uncalibrated RAM assumption.")
     if e["measurement"] == "HIL":
         require(
-            e["hil_frontend_confirmed"] and e["hil_timeout_resume_coordinated"],
-            "confirm HIL frontend and coordination",
-        )
-        require(
             128 not in s["mel_bins"] or e["hil_128_confirmed"],
-            "partner confirmation for HIL 128 mel",
+            "search.mel_bins: use [64] or set environment.hil_128_confirmed after confirming 128-mel hardware support",
         )
     return cfg
+
+
+def validate_hil_run(cfg):
+    env = cfg["environment"]
+    if env["measurement"] == "HIL":
+        for key, action in (
+            ("hil_frontend_confirmed", "verify frontend compatibility with the hardware worker"),
+            (
+                "hil_timeout_resume_coordinated",
+                "coordinate timeout and resume handling with the worker",
+            ),
+        ):
+            if not env[key]:
+                raise ValueError(
+                    f"environment.{key} is false: {action}, then set it to true before HIL run"
+                )
 
 
 def versions():

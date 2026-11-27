@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import platform
 import time
 import uuid
 import warnings
@@ -13,12 +14,12 @@ from pathlib import Path
 import yaml
 
 from . import search
-from .config import ROOT, board_value, digest, versions
+from .config import ROOT, board_value, digest, validate_hil_run, versions
 from .data import CLASS_NAMES, datasets, representative, sha
 from .model import activation_peak, build, export, macs
 from .protocol import (
     COLUMNS,
-    HW,
+    constraint_failure,
     Conflict,
     Report,
     atomic,
@@ -29,6 +30,7 @@ from .protocol import (
     write_json,
     verify_outcome,
 )
+from .progress import cumulative, display, logger, study_log, trial_label
 from .train import train
 
 
@@ -91,7 +93,7 @@ def setup(folder, cfg, data):
                 "Resume settings, runtime versions, git SHA or cache fingerprints differ"
             )
         return saved["run_id"]
-    if any(p.name != ".host.lock" for p in folder.iterdir()):
+    if any(p.name not in {".host.lock", "nas.log"} for p in folder.iterdir()):
         raise Conflict("Run folder contains files without resolved config")
     run_id = str(uuid.uuid4())
     saved = dict(
@@ -198,11 +200,24 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
     )
     model = ram = content = runner = None
     error = None
+    label = trial_label(number, env["trials"])
+    stages_text = " | ".join(
+        f"S{i} {st['blocks']}x{st['conv']} kernel={st['kernel'][0]}x{st['kernel'][1]} channels={st['width']}"
+        for i, st in enumerate(stages, 1)
+    )
+    logger.info("%s platform=%s mel_bins=%d %s", label, board, mel, stages_text)
+    build_s = export_s = None
+    started = time.monotonic()
     try:
         model = build(shape, stages, cfg["training"]["training_seed"])
+        build_s = time.monotonic() - started
         request.update(MACs=macs(model), params=model.count_params())
         samples = ds["calibration"]
-        content, runner = export(model, samples)
+        started = time.monotonic()
+        try:
+            content, runner = export(model, samples)
+        finally:
+            export_s = time.monotonic() - started
         info = runner.metadata()
         peak = activation_peak(runner)
         weights = len(content) if board_value(app["weights_in_ram"], board, mel) else 0
@@ -243,7 +258,7 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
             )
         else:
             request["ram_estimator"] = "ratio_fallback_1"
-        print(f"Dummy export failed: {error}; RAM estimate={request['ram_estimator']}", flush=True)
+        logger.error("%s Dummy export failed: %s", label, error)
     ratio = ram / (app["ram_platform_kib"][board] * 1024) if ram is not None else 1.0
     penalty = max(app["platform_power_mw"].values()) * app["S_s"] * (2 + ratio)
     initial = dict.fromkeys(COLUMNS, "")
@@ -284,10 +299,16 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
     elif old:
         (folder / f"{base}_dummy.tflite").unlink(missing_ok=True)
     write_json(folder / f"{base}_config.json", request)
-    print(
-        f"{env['run_name']}/{study_id} {env['sampler']} trial {number}/{env['trials']} {board} "
-        f"mel={mel} MACs={request.get('MACs')} stages={stages} dummy={'error' if error else 'ready'}",
-        flush=True,
+    quant = request.get("input_quantization", {})
+    logger.info(
+        "%s %s build_s=%.3f dummy_export_s=%s input_scale=%s input_zero_point=%s request=%s",
+        label,
+        display(initial, "params MACs estimated_ram_bytes"),
+        build_s if build_s is not None else time.monotonic() - started,
+        "N/A" if export_s is None else f"{export_s:.3f}",
+        quant.get("scale", "N/A"),
+        quant.get("zero_point", "N/A"),
+        initial["measurement_status"],
     )
     return initial, request, model, error
 
@@ -302,6 +323,8 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
     samples = ds["calibration"]
     trained_path = folder / f"trial_{number:03}_trained.tflite"
     penalty = float(initial["penalty_energy_mj"])
+    published = time.monotonic()
+    label = trial_label(number, env["trials"])
     if not error and env["measurement"] == "proxy":
         report.measurement(
             initial,
@@ -316,7 +339,25 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
             raise Conflict("Previously observed terminal measurement changed")
         if not terminal and row["measurement_status"] != "pending":
             terminal = row
-            print("Measurement", {k: row[k] for k in HW if row[k]}, flush=True)
+            reason = constraint_failure(row, cfg)
+            logger.info(
+                "%s Hardware %s host_elapsed_s=%.2f reason=%s",
+                label,
+                display(
+                    row,
+                    "attempt_id measurement_status RAM_pass peak_ram_bytes flash_bytes latency_ms energy_mj energy_source measurement_time_s",
+                ),
+                time.monotonic() - published,
+                reason or "none",
+            )
+            if reason:
+                logger.info(
+                    "%s skip_training=%s policy=%s %s",
+                    label,
+                    env["skip_training"],
+                    "stop active training" if env["skip_training"] else "continue training",
+                    display(row, "violation_ratio penalty_energy_mj"),
+                )
         return row
 
     def record_training(seconds):
@@ -324,7 +365,17 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
         persist()
 
     def settle(ended):
-        row = report.wait(initial, ended + env["measurement_timeout_s"], env["poll_interval_s"])
+        def waiting(remaining):
+            logger.info(
+                "%s Waiting for hardware elapsed=%.1fs remaining=%.1fs",
+                label,
+                time.monotonic() - ended,
+                remaining,
+            )
+
+        row = report.wait(
+            initial, ended + env["measurement_timeout_s"], env["poll_interval_s"], waiting
+        )
         if observe() != row:
             raise Conflict("Terminal measurement changed before finalization")
         return row
@@ -385,84 +436,151 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
 
 
 def run(cfg):
+    validate_hil_run(cfg)
+    started = time.monotonic()
     e = cfg["environment"]
     folder = (Path(e["output_root"]) if e["host"] == "colab" else ROOT / "communications") / e[
         "run_name"
     ]
     folder.mkdir(parents=True, exist_ok=True)
-    with lock(folder / ".host.lock", blocking=False):
+    with lock(folder / ".host.lock", blocking=False), study_log(folder):
+        logger.info("Initializing study %s in %s", e["run_name"], folder.resolve())
         data = datasets(cfg)
+        resuming = (folder / "config.txt").exists()
         report = Report(folder, setup(folder, cfg, data))
-        for mel, ds in data.items():
-            shared = folder / f"features_{mel}"
-            shared.mkdir(exist_ok=True)
-            write_json(shared / "manifest.json", ds["manifest"])
-            print(f"Shared manifest: {(shared / 'manifest.json').resolve()}", flush=True)
-            if "calibration" not in ds:
-                ds["calibration"] = representative(
-                    ds, cfg["quantization"]["representative_samples"]
-                )
-            ds["calibration_sha256"] = hashlib.sha256(ds["calibration"].tobytes()).hexdigest()
-        order = search.schedule(cfg)
-        store = folder / "optuna_history.json"
-        history = reconcile(report, store, folder, order, cfg)
-        entries = history["trials"]
-
-        def persist():
-            try:
-                write_json(store, history)
-            except OSError as exc:
-                raise Conflict("Could not persist trial history") from exc
-
-        studies = {}
-        for name in dict.fromkeys(order):
-            count = sum(entry["study_id"] == name and bool(entry.get("final")) for entry in entries)
-            studies[name] = search.study(cfg, name, count)
-        for i, name in enumerate(order, 1):
-            study = studies[name]
-            options = search.choices(cfg, name)
-            entry = entries[i - 1] if i <= len(entries) else None
-            if entry and entry["study_id"] != name:
-                raise Conflict("Proposal study mismatch")
-            if entry and entry.get("final"):
-                search.replay(study, options, entry["params"], entry["final"])
-                continue
-            if entry:
-                if entry["params"].keys() != options.keys() or any(
-                    v not in options[k] for k, v in entry["params"].items()
-                ):
-                    raise Conflict("Persisted proposal outside search space")
-                study.enqueue_trial(entry["params"])
-            trial = study.ask()
-            params = {k: trial.suggest_categorical(k, v) for k, v in options.items()}
-            if entry is None:
-                entry = dict(study_id=name, params=params)
-                entries.append(entry)
-                persist()
-            rows = report.read()
-            old = rows[-1] if len(rows) == i else None
-            measured, final = attempt(cfg, data, folder, report, entry, old, i, name, persist)
-            trial.set_user_attr("constraint_violation", 1 - int(final["valid_candidate"]))
-            trial.set_user_attr("trial_num", i)
-            study.tell(trial, [float(final["objective_f1"]), float(final["objective_energy_mj"])])
-            entry.update(final=final, before_final=measured)
-            persist()
-            report.change(i, measured, final)
-            report.prefix.append(final)
-            prefix = report.prefix
-            print(
-                f"Final INT8 val F1={final['macro_f1']} test accuracy={final['test_accuracy']} "
-                f"objectives=({final['objective_f1']}, {final['objective_energy_mj']}) penalty={final['penalty_energy_mj']} "
-                f"trial={float(final['total_trial_time_s']):.2f}s",
-                flush=True,
-            )
-            for k in (
-                "valid_candidate",
-                "skipped",
-                "training_cache_hit",
-                "training_time_s",
-                "total_trial_time_s",
-            ):
-                print(f"  cumulative {k}={sum(float(r[k]) for r in prefix):.2f}")
-        print(f"{len(report.read())} finalized trials in {folder}", flush=True)
+        execute_study(cfg, folder, report, data, started, resuming)
     return folder
+
+
+def execute_study(cfg, folder, report, data, started, resuming):
+    e, t, app, space = (cfg[k] for k in ("environment", "training", "application", "search"))
+    devices = tf.config.get_visible_devices("GPU") or tf.config.get_visible_devices("CPU")
+    logger.info(
+        "Study host=%s measurement=%s hw_selection=%s sampler=%s trials=%d platforms=%s "
+        "skip_training=%s epochs=%d patience=%d L_s=%s S_s=%s mel_bins=%s "
+        "TensorFlow=%s Python=%s devices=%s output=%s",
+        e["host"],
+        e["measurement"],
+        e["hw_selection"],
+        e["sampler"],
+        e["trials"],
+        space["platforms"],
+        e["skip_training"],
+        t["epochs"],
+        t["patience"],
+        app["L_s"],
+        app["S_s"],
+        space["mel_bins"],
+        tf.__version__,
+        platform.python_version(),
+        [d.name for d in devices],
+        folder.resolve(),
+    )
+    for mel, ds in data.items():
+        shared = folder / f"features_{mel}"
+        shared.mkdir(exist_ok=True)
+        write_json(shared / "manifest.json", ds["manifest"])
+        logger.info(
+            "Dataset mel=%s cache=%s path=%s train=%d val=%d test=%d shared_manifest=%s",
+            mel,
+            "HIT" if ds["cache_hit"] else "MISS",
+            ds["folder"].resolve(),
+            *(len(ds[k][1]) for k in ("train", "val", "test")),
+            (shared / "manifest.json").resolve(),
+        )
+        if "calibration" not in ds:
+            ds["calibration"] = representative(ds, cfg["quantization"]["representative_samples"])
+        ds["calibration_sha256"] = hashlib.sha256(ds["calibration"].tobytes()).hexdigest()
+    order = search.schedule(cfg)
+    store = folder / "optuna_history.json"
+    history = reconcile(report, store, folder, order, cfg)
+    entries = history["trials"]
+
+    done = len(report.prefix)
+    previous_seconds = sum(float(r["total_trial_time_s"]) for r in report.prefix)
+    logger.info(
+        "Resume=%s finalized=%d/%d starting_trial=%s",
+        resuming,
+        done,
+        len(order),
+        done + 1 if done < len(order) else "complete",
+    )
+    if done:
+        cumulative(report.prefix, cfg, previous_seconds, started)
+
+    def persist():
+        try:
+            write_json(store, history)
+        except OSError as exc:
+            raise Conflict("Could not persist trial history") from exc
+
+    studies = {}
+    for name in dict.fromkeys(order):
+        count = sum(entry["study_id"] == name and bool(entry.get("final")) for entry in entries)
+        studies[name] = search.study(cfg, name, count)
+    for i, name in enumerate(order, 1):
+        study = studies[name]
+        options = search.choices(cfg, name)
+        entry = entries[i - 1] if i <= len(entries) else None
+        if entry and entry["study_id"] != name:
+            raise Conflict("Proposal study mismatch")
+        if entry and entry.get("final"):
+            search.replay(study, options, entry["params"], entry["final"])
+            continue
+        if entry:
+            if entry["params"].keys() != options.keys() or any(
+                v not in options[k] for k, v in entry["params"].items()
+            ):
+                raise Conflict("Persisted proposal outside search space")
+            study.enqueue_trial(entry["params"])
+        if name != "joint":
+            logger.info(
+                "%s Separate platform=%s platform_trial=%d/%d",
+                trial_label(i, len(order)),
+                name,
+                order[:i].count(name),
+                order.count(name),
+            )
+        trial = study.ask()
+        params = {k: trial.suggest_categorical(k, v) for k, v in options.items()}
+        if entry is None:
+            entry = dict(study_id=name, params=params)
+            entries.append(entry)
+            persist()
+        rows = report.read()
+        old = rows[-1] if len(rows) == i else None
+        measured, final = attempt(cfg, data, folder, report, entry, old, i, name, persist)
+        trial.set_user_attr("constraint_violation", 1 - int(final["valid_candidate"]))
+        trial.set_user_attr("trial_num", i)
+        study.tell(trial, [float(final["objective_f1"]), float(final["objective_energy_mj"])])
+        entry.update(final=final, before_final=measured)
+        persist()
+        report.change(i, measured, final)
+        report.prefix.append(final)
+        logger.info(
+            "%s %s",
+            trial_label(i, len(order)),
+            display(
+                final,
+                "trial_status measurement_status platform valid_candidate skipped training_status training_cache_hit epochs training_time_s "
+                "measurement_time_s total_trial_time_s val_accuracy macro_f1 test_accuracy test_macro_f1 latency_ms "
+                "energy_mj objective_f1 objective_energy_mj training_failure_reason",
+            ),
+        )
+        cumulative(report.prefix, cfg, previous_seconds, started)
+    from .analysis import pareto
+
+    points = [
+        (float(r["objective_f1"]), float(r["objective_energy_mj"]))
+        for r in report.prefix
+        if r["valid_candidate"] == "1"
+    ]
+    front = set(pareto(points))
+    logger.info(
+        "Study complete finalized=%d feasible_pareto_candidates=%d report=%s log=%s history=%s",
+        len(report.prefix),
+        sum(p in front for p in points),
+        report.path,
+        folder / "nas.log",
+        store,
+    )
