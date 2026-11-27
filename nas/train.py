@@ -48,6 +48,7 @@ def train(
     observed,
     training_ended,
     record_training,
+    restarting=False,
 ):
     e, t = cfg["environment"], cfg["training"]
     completed = dict(
@@ -76,7 +77,7 @@ def train(
     if cancel(observed()):
         logger.info("%s Hardware stopped training before epoch 1; training cache bypassed", label)
         return dict(status, skipped=1, training_status="skipped"), time.monotonic()
-    if e["training_cache"] and path.exists():
+    if e["training_cache"] and not restarting and path.exists():
         cached = cache_read(path, key, t["test_every_trial"], label)
         if cached:
             logger.info("%s Training cache HIT", label)
@@ -84,7 +85,10 @@ def train(
             atomic(trained_path, content)
             return dict(status, training_cache_hit=1, **values), time.monotonic()
 
-    logger.info("%s Training cache %s", label, "MISS" if e["training_cache"] else "disabled")
+    cache_status = "MISS" if e["training_cache"] else "disabled"
+    if restarting:
+        cache_status = "bypassed for restarted training"
+    logger.info("%s Training cache %s", label, cache_status)
 
     def batch(split):
         x, y = data[split]

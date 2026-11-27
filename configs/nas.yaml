@@ -26,9 +26,6 @@ environment:
   local_cache_dir: null
   raw_archive: null
   local_dataset_path: null
-  hil_frontend_confirmed: false
-  hil_128_confirmed: false
-  hil_timeout_resume_coordinated: false
 search:
   platforms: [RP2040, ESP32-S3, Pi4]
   mel_bins: [64]

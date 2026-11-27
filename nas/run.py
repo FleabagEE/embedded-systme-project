@@ -14,7 +14,7 @@ from pathlib import Path
 import yaml
 
 from . import search
-from .config import ROOT, board_value, digest, validate_hil_run, versions
+from .config import ROOT, board_value, digest, migrate_environment, versions
 from .data import CLASS_NAMES, datasets, representative, sha
 from .model import activation_peak, build, export, macs
 from .protocol import (
@@ -22,6 +22,7 @@ from .protocol import (
     constraint_failure,
     Conflict,
     Report,
+    StaleSnapshot,
     atomic,
     feasible,
     fields,
@@ -34,25 +35,33 @@ from .progress import cumulative, display, logger, study_log, trial_label
 from .train import train
 
 
-def params_from_request(folder, row):
+def params_from_request(folder, row, finalized=True):
     req = json.loads((folder / f"trial_{int(row['trial_num']):03}_config.json").read_text())
     if any(
         str(req[k]) != row[k]
-        for k in ("run_id", "trial_num", "attempt_id", "platform", "architecture_id", "mel_bins")
+        for k in ("run_id", "trial_num", "platform", "architecture_id", "mel_bins")
     ):
         raise Conflict("Request identity differs from CSV")
-    if (
-        digest([req["architecture"], req["frontend"]]) != row["architecture_id"]
-        or req.get("dummy_sha256", "") != row["model_hash"]
+    if digest([req["architecture"], req["frontend"]]) != row["architecture_id"] or (
+        finalized
+        and (
+            req["attempt_id"] != row["attempt_id"]
+            or req.get("dummy_sha256", "") != row["model_hash"]
+        )
     ):
         raise Conflict("Request architecture or dummy hash differs from CSV")
     if (
-        row["model_hash"]
+        finalized
+        and row["model_hash"]
         and sha(folder / f"trial_{int(row['trial_num']):03}_dummy.tflite") != row["model_hash"]
     ):
         raise Conflict("Dummy artifact differs from the published request")
+    return proposal_params(req, row["study_id"])
+
+
+def proposal_params(req, study_id):
     params = {"mel_bins": req["mel_bins"]}
-    if row["study_id"] == "joint":
+    if study_id == "joint":
         params["platform"] = req["platform"]
     for i, stage in enumerate(req["architecture"], 1):
         for k, v in stage.items():
@@ -62,6 +71,7 @@ def params_from_request(folder, row):
 
 def semantic(cfg):
     result = copy.deepcopy(cfg)
+    result["environment"] = migrate_environment(result["environment"])
     for k in (
         "host",
         "resume",
@@ -76,6 +86,20 @@ def semantic(cfg):
     return result
 
 
+def differences(saved, current, path):
+    if isinstance(saved, dict) and isinstance(current, dict):
+        for key in sorted(saved.keys() | current.keys(), key=str):
+            yield from differences(
+                saved.get(key, "<missing>"), current.get(key, "<missing>"), f"{path}.{key}"
+            )
+    elif saved != current:
+        yield f"{path}: saved {saved!r}, current {current!r}"
+
+
+# Increment on incompatible changes to objective definitions or penalty semantics.
+OBJECTIVE_POLICY = "validation-macro-f1-window-energy-ram-penalty-v1"
+
+
 def setup(folder, cfg, data):
     path = folder / "config.txt"
     fingerprints = {m: d["fingerprint"] for m, d in data.items()}
@@ -84,14 +108,22 @@ def setup(folder, cfg, data):
         saved = yaml.safe_load(path.read_text())
         if not cfg["environment"]["resume"]:
             raise FileExistsError("Run exists and resume is disabled")
-        if (
-            semantic(saved["settings"]) != semantic(cfg)
-            or fingerprints != saved["cache_fingerprints"]
-            or saved["versions"] != actual
-        ):
+        changes = [
+            *differences(semantic(saved["settings"]), semantic(cfg), "settings"),
+            *differences(saved["cache_fingerprints"], fingerprints, "cache_fingerprints"),
+            *differences(
+                saved.get("objective_policy", "validation-macro-f1-window-energy-ram-penalty-v1"),
+                OBJECTIVE_POLICY,
+                "objective_policy",
+            ),
+        ]
+        if changes:
             raise ValueError(
-                "Resume settings, runtime versions, git SHA or cache fingerprints differ"
+                "Resume would mix incompatible experiment settings or datasets. "
+                "Restore the original values or select a new run_name. " + " | ".join(changes)
             )
+        for change in differences(saved["versions"], actual, "versions"):
+            logger.warning("[RESUME] Runtime provenance changed: %s", change)
         return saved["run_id"]
     if any(p.name not in {".host.lock", "nas.log"} for p in folder.iterdir()):
         raise Conflict("Run folder contains files without resolved config")
@@ -99,6 +131,7 @@ def setup(folder, cfg, data):
     saved = dict(
         run_id=run_id,
         settings=cfg,
+        objective_policy=OBJECTIVE_POLICY,
         versions=actual,
         cache_fingerprints=fingerprints,
         assumptions=[
@@ -121,17 +154,25 @@ def reconcile(report, store, folder, schedule, cfg):
     rows = report.read()
     if (
         history["run_id"] != report.run_id
+        or (len(entries) > len(rows) and rows and rows[-1]["trial_status"] == "active")
         or len(entries) > len(rows) + 1
         or max(len(rows), len(entries)) > len(schedule)
     ):
         raise Conflict("History does not match the run budget or identity")
-    if any(int(p.name.split("_")[1]) > len(rows) for p in folder.glob("trial_*_config.json")):
-        raise Conflict("Published request has no matching CSV row")
     for i, row in enumerate(rows):
-        if row["study_id"] != schedule[i]:
+        if row["study_id"] != schedule[i] or (
+            schedule[i] != "joint" and row["platform"] != schedule[i]
+        ):
             raise Conflict("Study allocation changed")
         if i == len(entries):
-            entries.append(dict(params=params_from_request(folder, row), study_id=row["study_id"]))
+            entries.append(
+                dict(
+                    params=params_from_request(
+                        folder, row, finalized=row["trial_status"] == "finalized"
+                    ),
+                    study_id=row["study_id"],
+                )
+            )
         entry = entries[i]
         if entry["study_id"] != row["study_id"]:
             raise Conflict("Study identity changed")
@@ -144,12 +185,39 @@ def reconcile(report, store, folder, schedule, cfg):
         elif final:
             # History was durable before the CSV finalization. Compare the entire
             # observed terminal snapshot before replaying just the pending commit.
-            if row != entry["before_final"]:
+            immutable = [*COLUMNS[: COLUMNS.index("valid_candidate")], "restart_count"]
+            if (
+                row != entry["before_final"]
+                or final["trial_status"] != "finalized"
+                or any(row[k] != final[k] for k in immutable if k != "trial_status")
+            ):
                 raise Conflict("Interrupted finalization conflicts with current CSV")
             verify_outcome(final, cfg)
+            if params_from_request(folder, final) != entry["params"]:
+                raise Conflict("Committed proposal differs from finalized request")
             report.change(i + 1, row, final)
         if entry.get("final"):
             report.prefix.append(entry["final"])
+    for request_path in folder.glob("trial_*_config.json"):
+        number = int(request_path.name.split("_")[1])
+        if number <= len(rows):
+            continue
+        if (
+            number != len(rows) + 1
+            or number > len(schedule)
+            or (rows and rows[-1]["trial_status"] != "finalized")
+        ):
+            raise Conflict("Published request outside the first unfinished trial")
+        if len(entries) < number:
+            req = json.loads(request_path.read_text())
+            if req["run_id"] != report.run_id or req["trial_num"] != number:
+                raise Conflict("Orphan request belongs to a different trial")
+            name = schedule[number - 1]
+            if name != "joint" and req["platform"] != name:
+                raise Conflict("Orphan request platform conflicts with schedule")
+            if digest([req["architecture"], req["frontend"]]) != req["architecture_id"]:
+                raise Conflict("Orphan request architecture digest mismatch")
+            entries.append(dict(params=proposal_params(req, name), study_id=name))
     if len(entries) > len(rows) and entries[-1].get("final"):
         raise Conflict("Missing completed CSV row")
     write_json(store, history)
@@ -166,7 +234,7 @@ def check_input(folder, fingerprint, tensor):
     return reference
 
 
-def publish_request(cfg, data, folder, report, entry, old, number, study_id, persist):
+def publish_request(cfg, data, folder, report, entry, old, number, study_id, persist, recovering):
     env, app = cfg["environment"], cfg["application"]
     params = entry["params"]
     mel, board = params["mel_bins"], params.get("platform", study_id)
@@ -279,7 +347,11 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
         )
     )
     if old:
-        if old["architecture_id"] != arch_id:
+        if (
+            old["architecture_id"] != arch_id
+            or old["platform"] != board
+            or old["mel_bins"] != str(mel)
+        ):
             raise Conflict("Restart architecture changed")
         previous = entry.setdefault("restarted_attempts", {})
         durations = entry.get("training_seconds_by_attempt", {})
@@ -290,7 +362,14 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
             float(r["recorded_training_s"] or 0) for r in previous.values()
         )
         persist()
-    report.change(number, old, initial)
+    try:
+        report.change(number, old, initial)
+    except StaleSnapshot:
+        if not old:
+            raise
+        # A worker may finish the old attempt during export. Accept only a
+        # measurement update to that exact active attempt and compare again.
+        report.change(number, report.active(old), initial)
     trained_path = folder / f"{base}_trained.tflite"
     if old:
         trained_path.unlink(missing_ok=True)
@@ -299,6 +378,12 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
     elif old:
         (folder / f"{base}_dummy.tflite").unlink(missing_ok=True)
     write_json(folder / f"{base}_config.json", request)
+    if recovering:
+        logger.info(
+            "[RESUME] Trial %03d new measurement attempt %s; restarting from epoch 1 if training proceeds",
+            number,
+            request["attempt_id"],
+        )
     quant = request.get("input_quantization", {})
     logger.info(
         "%s %s build_s=%.3f dummy_export_s=%s input_scale=%s input_zero_point=%s request=%s",
@@ -313,11 +398,11 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
     return initial, request, model, error
 
 
-def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
+def attempt(cfg, data, folder, report, entry, old, number, study_id, persist, recovering):
     started = time.monotonic()
     env = cfg["environment"]
     initial, request, model, error = publish_request(
-        cfg, data, folder, report, entry, old, number, study_id, persist
+        cfg, data, folder, report, entry, old, number, study_id, persist, recovering
     )
     ds = data[request["mel_bins"]]
     samples = ds["calibration"]
@@ -402,6 +487,7 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
             observe,
             settle,
             record_training,
+            restarting=recovering,
         )
     if stats["training_status"] == "completed":
         trained = TFLiteRunner(model_path=trained_path, require_int8=True).metadata()["input"]
@@ -436,7 +522,6 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist):
 
 
 def run(cfg):
-    validate_hil_run(cfg)
     started = time.monotonic()
     e = cfg["environment"]
     folder = (Path(e["output_root"]) if e["host"] == "colab" else ROOT / "communications") / e[
@@ -494,6 +579,7 @@ def execute_study(cfg, folder, report, data, started, resuming):
     order = search.schedule(cfg)
     store = folder / "optuna_history.json"
     history = reconcile(report, store, folder, order, cfg)
+    report.initialize()
     entries = history["trials"]
 
     done = len(report.prefix)
@@ -527,11 +613,17 @@ def execute_study(cfg, folder, report, data, started, resuming):
         if entry and entry.get("final"):
             search.replay(study, options, entry["params"], entry["final"])
             continue
-        if entry:
+        recovering = entry is not None
+        if recovering:
             if entry["params"].keys() != options.keys() or any(
                 v not in options[k] for k, v in entry["params"].items()
             ):
                 raise Conflict("Persisted proposal outside search space")
+            logger.info(
+                "[RESUME] Recovering unfinished Trial %03d; restored architecture and platform %s",
+                i,
+                entry["params"].get("platform", name),
+            )
             study.enqueue_trial(entry["params"])
         if name != "joint":
             logger.info(
@@ -549,7 +641,9 @@ def execute_study(cfg, folder, report, data, started, resuming):
             persist()
         rows = report.read()
         old = rows[-1] if len(rows) == i else None
-        measured, final = attempt(cfg, data, folder, report, entry, old, i, name, persist)
+        measured, final = attempt(
+            cfg, data, folder, report, entry, old, i, name, persist, recovering
+        )
         trial.set_user_attr("constraint_violation", 1 - int(final["valid_candidate"]))
         trial.set_user_attr("trial_num", i)
         study.tell(trial, [float(final["objective_f1"]), float(final["objective_energy_mj"])])

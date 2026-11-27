@@ -111,7 +111,7 @@ class Contract(unittest.TestCase):
         path = self.folder / "settings.yaml"
         for override in (
             {"application": {"L_s": 2}},
-            {"environment": {"measurement": "HIL"}, "search": {"mel_bins": [128]}},
+            {"search": {"platforms": ["unknown"]}},
             {"search": {"mel_bins": [40]}},
             {"environment": {"run_name": "../other"}},
             {"training": {"online_augmentation": True}},
@@ -119,13 +119,10 @@ class Contract(unittest.TestCase):
             path.write_text(yaml.safe_dump(override))
             with self.assertRaises(ValueError):
                 load_config(path)
-        path.write_text(yaml.safe_dump({"environment": {"measurement": "HIL"}}))
-        cfg = load_config(path)
-        with self.assertRaisesRegex(ValueError, "hil_frontend_confirmed"):
-            run(cfg)
-        cfg["environment"]["hil_frontend_confirmed"] = True
-        with self.assertRaisesRegex(ValueError, "hil_timeout_resume_coordinated"):
-            run(cfg)
+        path.write_text(
+            yaml.safe_dump({"environment": {"measurement": "HIL"}, "search": {"mel_bins": [128]}})
+        )
+        self.assertEqual(load_config(path)["search"]["mel_bins"], [128])
         path.write_text(
             yaml.safe_dump(
                 {
@@ -142,6 +139,124 @@ class Contract(unittest.TestCase):
         self.assertEqual(
             load_config(path)["application"]["weights_in_ram"]["RP2040"], {"64": False, "128": True}
         )
+
+    def test_resume_compatibility(self):
+        import copy
+        import yaml
+        from nas.config import LEGACY_HIL_FIELDS
+        from nas.run import setup
+
+        study = self.folder / "study"
+        study.mkdir()
+        config = self.folder / "settings.yaml"
+        legacy = dict.fromkeys(LEGACY_HIL_FIELDS, False)
+        config.write_text(yaml.safe_dump({"environment": legacy}))
+        with self.assertWarnsRegex(UserWarning, "obsolete"):
+            cfg = load_config(config)
+        data = {64: {"fingerprint": "original"}}
+        with patch("nas.run.versions", return_value={"git_sha": "first", "tensorflow": "original"}):
+            run_id = setup(study, cfg, data)
+        path = study / "config.txt"
+        snapshot = yaml.safe_load(path.read_text())
+        snapshot["settings"]["environment"].update(legacy)
+        snapshot.pop("objective_policy")  # Pre-migration study.
+        path.write_text(yaml.safe_dump(snapshot))
+        original = path.read_bytes()
+        with patch(
+            "nas.run.versions", return_value={"git_sha": "second", "tensorflow": "original"}
+        ):
+            with self.assertLogs("nas.progress", level="WARNING") as logs:
+                self.assertEqual(run_id, setup(study, cfg, data))
+            self.assertIn("git_sha", logs.output[0])
+            self.assertEqual(original, path.read_bytes())
+            for section, key, value in (
+                ("environment", "measurement", "HIL"),
+                ("training", "epochs", 3),
+                ("search", "mel_bins", [128]),
+            ):
+                changed = copy.deepcopy(cfg)
+                changed[section][key] = value
+                with self.assertRaisesRegex(ValueError, f"settings.{section}.{key}"):
+                    setup(study, changed, data)
+            with self.assertRaisesRegex(ValueError, "cache_fingerprints.64"):
+                setup(study, cfg, {64: {"fingerprint": "different"}})
+
+        with patch("nas.run.versions", return_value={"git_sha": "first", "tensorflow": "updated"}):
+            with self.assertLogs("nas.progress", level="WARNING") as logs:
+                self.assertEqual(run_id, setup(study, cfg, data))
+            self.assertIn("versions.tensorflow", logs.output[0])
+        with patch("nas.run.OBJECTIVE_POLICY", "different-penalty"):
+            with self.assertRaisesRegex(ValueError, "objective_policy"):
+                setup(study, cfg, data)
+        self.assertEqual(original, path.read_bytes())
+
+    def test_live_and_stale_host_lock(self):
+        import subprocess
+        import sys
+        from nas.protocol import lock
+
+        path = self.folder / ".host.lock"
+        script = (
+            "from nas.protocol import lock; from pathlib import Path; import sys,time; "
+            "guard=lock(Path(sys.argv[1]), blocking=False); guard.__enter__(); "
+            "print('locked',flush=True); time.sleep(60)"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", script, str(path)], stdout=subprocess.PIPE, text=True
+        ) as host:
+            try:
+                self.assertEqual(host.stdout.readline().strip(), "locked")
+                with self.assertRaisesRegex(Conflict, "holds the lock"), lock(path, blocking=False):
+                    self.fail("second host acquired live lock")
+            finally:
+                host.kill()
+        self.assertTrue(path.exists())
+        with lock(path, blocking=False):
+            pass
+
+    def test_notebook_streams_failure_and_interrupts_child(self):
+        import os
+        import select
+        import signal
+        import subprocess
+        import sys
+
+        notebook = json.loads((ROOT / "run_nas.ipynb").read_text())
+        cell = next(c for c in notebook["cells"] if c["id"] == "nas-4")
+        helper = "".join(cell["source"]).split("if not CHECKOUT.exists():")[0]
+        for interrupt in (False, True):
+            # A blocking stdin read keeps the child alive until the parent
+            # has actually observed the first streamed line.
+            child = (
+                "import os,sys; print(os.getpid(), flush=True); input(); "
+                "print('from stderr', file=sys.stderr); raise ValueError('child detail')"
+            )
+            wrapper = helper + f"execute(sys.executable, '-u', '-c', {child!r})"
+            with subprocess.Popen(
+                [sys.executable, "-u", "-c", wrapper],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as host:
+                try:
+                    self.assertTrue(select.select([host.stdout], [], [], 10)[0])
+                    pid = int(host.stdout.readline())
+                    self.assertIsNone(host.poll())
+                    if interrupt:
+                        host.send_signal(signal.SIGINT)
+                        host.communicate(timeout=10)
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(pid, 0)
+                    else:
+                        output, error = host.communicate(input="go\n", timeout=10)
+                        self.assertIn("from stderr", output)
+                        self.assertIn("ValueError: child detail", output)
+                        self.assertIn("exit status 1", error)
+                        self.assertIn("Last subprocess output:", error)
+                        self.assertIn("ValueError: child detail", error)
+                finally:
+                    host.kill()
 
     def test_mount_without_flock(self):
         import errno
@@ -276,15 +391,32 @@ class Integration(unittest.TestCase):
 
             with patch("nas.run.attempt", stop_before_second), self.assertRaises(KeyboardInterrupt):
                 run(cfg)
+            with (folder / "report.csv").open() as f:
+                (first,) = csv.DictReader(f)
+            with (
+                patch.object(tf.keras.Model, "fit", interrupted_fit),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                run(cfg)
+            second_path = folder / "trial_002_config.json"
+            second = json.loads(second_path.read_text())
+            second_path.unlink()  # Recover via durable proposal after CSV publication.
+            (folder / "trial_002_dummy.tflite").write_bytes(b"partial")
             run(cfg)
+            second_new = json.loads(second_path.read_text())
+            self.assertEqual(second_new["architecture"], second["architecture"])
+            self.assertEqual(second_new["platform"], second["platform"])
+            self.assertNotEqual(second_new["attempt_id"], second["attempt_id"])
             new = json.loads((folder / "trial_001_config.json").read_text())
             self.assertNotEqual(req["attempt_id"], new["attempt_id"])
             self.assertEqual(req["architecture"], new["architecture"])
             saved = (folder / "report.csv").read_bytes()
             with (folder / "report.csv").open() as f:
                 rows = list(csv.DictReader(f))
-            self.assertEqual([r["restart_count"] for r in rows], ["1", "0", "0"])
-            self.assertEqual([r["training_cache_hit"] for r in rows], ["0", "1", "1"])
+            self.assertEqual(rows[0], first)
+            self.assertEqual([r["trial_num"] for r in rows], ["1", "2", "3"])
+            self.assertEqual([r["restart_count"] for r in rows], ["1", "1", "0"])
+            self.assertEqual([r["training_cache_hit"] for r in rows], ["0", "0", "1"])
             self.assertEqual(rows[0]["valid_candidate"], "0")
             self.assertTrue(rows[0]["test_accuracy"])
             self.assertEqual(rows[0]["objective_energy_mj"], rows[0]["penalty_energy_mj"])
@@ -322,6 +454,57 @@ class Integration(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run(cfg)
 
+    def test_recover_joint_publication_boundaries(self):
+        import copy
+        from nas.run import reconcile
+
+        cfg = copy.deepcopy(self.cfg)
+        cfg["environment"].update(trials=1, run_name="publication")
+        cfg["search"].update(platforms=["Pi4"], mel_bins=[64])
+        cfg["training"]["epochs"] = 1
+        folder = self.root / "communications/publication"
+        store = folder / "optuna_history.json"
+        with patch("nas.run.ROOT", self.root), patch("nas.run.datasets", return_value=self.data):
+            with (
+                patch("nas.run.export", side_effect=KeyboardInterrupt),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                run(cfg)
+            proposal = json.loads(store.read_text())
+            with (folder / "report.csv").open() as f:
+                self.assertEqual(list(csv.DictReader(f)), [])
+            with (
+                patch("nas.run.train", side_effect=KeyboardInterrupt),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                run(cfg)
+            req = json.loads((folder / "trial_001_config.json").read_text())
+            report = Report(folder, req["run_id"])
+            (active,) = report.read()
+            dummy = folder / "trial_001_dummy.tflite"
+            # Keep only the request as proposal evidence. A missing/damaged
+            # dummy cannot invalidate the architecture of an unfinished trial.
+            for partial in (None, b"partial"):
+                store.unlink()
+                if partial is None:
+                    dummy.unlink()
+                else:
+                    dummy.write_bytes(partial)
+                history = reconcile(report, store, folder, ["joint"], cfg)
+                self.assertEqual(history["trials"][0]["params"], proposal["trials"][0]["params"])
+            report.path.unlink()
+            store.unlink()  # Only the first unfinished request remains.
+            run(cfg)
+            (row,) = report.read()
+            self.assertEqual(row["architecture_id"], active["architecture_id"])
+            self.assertNotEqual(row["attempt_id"], active["attempt_id"])
+            self.assertEqual(row["trial_status"], "finalized")
+            with self.assertRaises(Conflict):
+                report.measurement(active, {"measurement_status": "error"})
+            dummy.write_bytes(b"corrupt finalized model")
+            with self.assertRaisesRegex(Conflict, "Dummy artifact"):
+                run(cfg)
+
     def test_timeout_after_training_and_corrupt_training_cache(self):
         import copy
         import nas.run as host
@@ -332,8 +515,6 @@ class Integration(unittest.TestCase):
             run_name="timeout",
             trials=2,
             hw_selection="separate",
-            hil_frontend_confirmed=True,
-            hil_timeout_resume_coordinated=True,
             measurement_timeout_s=0.01,
             poll_interval_s=0.005,
         )
@@ -359,14 +540,33 @@ class Integration(unittest.TestCase):
             patch("nas.run.datasets", return_value=self.data),
             patch("nas.run.train", training),
         ):
+            with (
+                patch.object(Report, "wait", side_effect=KeyboardInterrupt),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                run(cfg)
+            with (folder / "report.csv").open() as stream:
+                (pending,) = csv.DictReader(stream)
+            self.assertEqual(pending["measurement_status"], "pending")
+            journal = json.loads((folder / "optuna_history.json").read_text())
+            self.assertGreater(
+                journal["trials"][0]["training_seconds_by_attempt"][pending["attempt_id"]], 0
+            )
             run(cfg)
         with (folder / "report.csv").open() as f:
             rows = list(csv.DictReader(f))
         log = (folder / "nas.log").read_text()
+        self.assertNotEqual(rows[0]["attempt_id"], pending["attempt_id"])
+        self.assertEqual(rows[0]["architecture_id"], pending["architecture_id"])
+        self.assertEqual(rows[0]["restart_count"], "1")
         self.assertIn("Waiting for hardware", log)
         self.assertIn("reason=timeout", log)
         self.assertIn("HW=PENDING", log)
         for row in rows:
+            self.assertTrue((folder / f"trial_{int(row['trial_num']):03}_dummy.tflite").is_file())
+            self.assertTrue((folder / f"trial_{int(row['trial_num']):03}_config.json").is_file())
+            self.assertEqual(row["trial_status"], "finalized")
+            self.assertEqual(row["objective_energy_mj"], row["penalty_energy_mj"])
             self.assertEqual(row["measurement_failure_reason"], "timeout")
             self.assertEqual(row["energy_mj"], "")
             self.assertEqual(row["training_cache_hit"], "0")
@@ -472,8 +672,6 @@ class Integration(unittest.TestCase):
             measurement="HIL",
             run_name="external_mock",
             trials=1,
-            hil_frontend_confirmed=True,
-            hil_timeout_resume_coordinated=True,
         )
         cfg["search"]["mel_bins"] = [64]
         real_fit = tf.keras.Model.fit

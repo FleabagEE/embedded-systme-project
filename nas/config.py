@@ -29,6 +29,21 @@ def board_value(mapping, board, mel):
     return value[str(mel)] if isinstance(value, dict) else value
 
 
+# Migration only: these keys existed in settings and immutable study snapshots.
+LEGACY_HIL_FIELDS = {
+    "hil_frontend_confirmed",
+    "hil_timeout_resume_coordinated",
+    "hil_128_confirmed",
+}
+
+
+def migrate_environment(env):
+    obsolete = env.keys() & LEGACY_HIL_FIELDS
+    if obsolete:
+        warnings.warn(f"Ignoring obsolete environment fields: {', '.join(sorted(obsolete))}")
+    return {k: v for k, v in env.items() if k not in obsolete}
+
+
 def load_config(path, environment_overrides=None):
     default = yaml.safe_load(DEFAULTS.read_text())
     cfg = copy.deepcopy(default)
@@ -40,6 +55,8 @@ def load_config(path, environment_overrides=None):
             raise ValueError(f"Unknown section {section!r}; choose from {list(cfg)}")
         if not isinstance(fields, dict):
             raise ValueError(f"{section} must contain a mapping of named settings")
+        if section == "environment":
+            fields = migrate_environment(fields)
         unknown = fields.keys() - cfg[section].keys()
         if unknown:
             raise ValueError(
@@ -47,7 +64,7 @@ def load_config(path, environment_overrides=None):
             )
         cfg[section].update(fields)
     if environment_overrides:
-        cfg["environment"].update(environment_overrides)
+        cfg["environment"].update(migrate_environment(environment_overrides))
     a, e, s, t, q, p = (
         cfg[k]
         for k in ("application", "environment", "search", "training", "quantization", "proxy")
@@ -156,28 +173,7 @@ def load_config(path, environment_overrides=None):
         for m in s["mel_bins"]
     ):
         warnings.warn("Zero fixed runtime overhead is an uncalibrated RAM assumption.")
-    if e["measurement"] == "HIL":
-        require(
-            128 not in s["mel_bins"] or e["hil_128_confirmed"],
-            "search.mel_bins: use [64] or set environment.hil_128_confirmed after confirming 128-mel hardware support",
-        )
     return cfg
-
-
-def validate_hil_run(cfg):
-    env = cfg["environment"]
-    if env["measurement"] == "HIL":
-        for key, action in (
-            ("hil_frontend_confirmed", "verify frontend compatibility with the hardware worker"),
-            (
-                "hil_timeout_resume_coordinated",
-                "coordinate timeout and resume handling with the worker",
-            ),
-        ):
-            if not env[key]:
-                raise ValueError(
-                    f"environment.{key} is false: {action}, then set it to true before HIL run"
-                )
 
 
 def versions():

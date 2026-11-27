@@ -51,13 +51,18 @@ def lock(path, blocking=True):
         try:
             fcntl.flock(handle, mode)
         except OSError as exc:
+            if isinstance(exc, BlockingIOError):
+                raise Conflict(f"Another process holds the lock at {path}") from exc
             if exc.errno not in {errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOLCK}:
                 raise
             # Some Drive FUSE mounts do not implement flock. Coordinate processes
             # on this host locally; remote timeout/resume still needs the partner.
             local_name = hashlib.sha256(str(path.resolve()).encode()).hexdigest()
             with (Path(tempfile.gettempdir()) / f"nas-{local_name}.lock").open("a+") as local:
-                fcntl.flock(local, mode)
+                try:
+                    fcntl.flock(local, mode)
+                except BlockingIOError as busy:
+                    raise Conflict(f"Another local process holds the lock for {path}") from busy
                 yield
         else:
             yield
@@ -75,6 +80,11 @@ class Report:
         self.run_id = run_id
         self.guard = folder / ".report.lock"
         self.prefix = []
+
+    def initialize(self):
+        with lock(self.guard):
+            if not self.path.exists():
+                atomic(self.path, (",".join(COLUMNS) + "\r\n").encode())
 
     def read(self):
         try:
