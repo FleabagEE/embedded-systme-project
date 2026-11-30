@@ -10,7 +10,7 @@ import matplotlib.pyplot as plt
 import yaml
 
 from .config import digest
-from .protocol import Report, verify_outcome
+from .protocol import LEGACY_POLICY, Report, verify_outcome
 
 
 def pareto(points):
@@ -44,9 +44,11 @@ def analyze(paths, output):
         rows = [r for r in Report(path, saved["run_id"]).read() if r["trial_status"] == "finalized"]
         if not rows:
             raise ValueError(f"No finalized trials: {path}")
+        policy = saved.get("objective_policy", LEGACY_POLICY)
         match = digest(
             [
                 app,
+                policy,
                 cfg["search"],
                 cfg["training"],
                 cfg["quantization"],
@@ -74,7 +76,7 @@ def analyze(paths, output):
         timed_hardware = 0
         scatter_labeled = False
         for i, r in enumerate(rows, 1):
-            verify_outcome(r, cfg)
+            verify_outcome(r, cfg, policy)
             board_counts[r["platform"]] += 1
             restarts += int(r["restart_count"])
             issued += bool(r["model_hash"])

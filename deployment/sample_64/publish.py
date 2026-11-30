@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 import yaml
-from protocol import Report, atomic, fields, write_json
+from protocol import OBJECTIVE_POLICY, Report, atomic, fields, penalty_values, write_json
 
 PACKAGE = Path(__file__).resolve().parent
 
@@ -17,7 +17,8 @@ def publish(destination, timeout=None):
     saved = yaml.safe_load((PACKAGE / "config.txt").read_text())
     (template,) = Report(PACKAGE, saved["run_id"]).read()
     settings = saved["settings"]
-    app, env = settings["application"], settings["environment"]
+    env = settings["environment"]
+    saved["objective_policy"] = OBJECTIVE_POLICY
     destination.mkdir(parents=True, exist_ok=False)
     saved["run_id"] = str(uuid.uuid4())
     atomic(destination / "config.txt", yaml.safe_dump(saved, sort_keys=False).encode())
@@ -38,7 +39,7 @@ def publish(destination, timeout=None):
             trained_input_metadata=f"{base}_{attempt}_trained_input.json",
         )
         board = request["platform"]
-        ratio = request["estimated_ram_bytes"] / (1024 * app["ram_platform_kib"][board])
+        ratio, penalty = penalty_values(dict(request, measurement_status="pending"), settings)
         row = {
             **template,
             **fields({k: v for k, v in request.items() if k in template}),
@@ -47,9 +48,7 @@ def publish(destination, timeout=None):
                     study_id=board,
                     model_hash=request["dummy_sha256"],
                     violation_ratio=ratio,
-                    penalty_energy_mj=max(app["platform_power_mw"].values())
-                    * app["S_s"]
-                    * (2 + ratio),
+                    penalty_energy_mj=penalty,
                 )
             ),
         }
@@ -61,6 +60,7 @@ def publish(destination, timeout=None):
         result = report.wait(
             row, started + (timeout or env["measurement_timeout_s"]), env["poll_interval_s"]
         )
+        ratio, penalty = penalty_values(result, settings)
         final = {
             **result,
             **fields(
@@ -74,7 +74,9 @@ def publish(destination, timeout=None):
                     skipped=0,
                     valid_candidate=0,
                     objective_f1=0,
-                    objective_energy_mj=row["penalty_energy_mj"],
+                    violation_ratio=ratio,
+                    penalty_energy_mj=penalty,
+                    objective_energy_mj=penalty,
                     total_trial_time_s=time.monotonic() - started,
                 )
             ),

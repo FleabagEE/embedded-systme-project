@@ -79,7 +79,7 @@ The [standalone hardware integration package](deployment/sample_64/README.md) in
 | Field | Required meaning |
 |---|---|
 | `RAM_pass` | 1 if actual backend memory/arena allocation fits policy; 0 if confirmed memory failure; blank if unknown |
-| `peak_ram_bytes` | Actual peak RAM in bytes if available; document what it includes; not KB or estimator |
+| `peak_ram_bytes` | Optional column. Actual peak RAM in bytes if available; document what it includes; not KB or estimator |
 | `flash_bytes` | Actual model/firmware flash footprint, bytes, if available; document scope |
 | `logmel_latency_ms` | Frontend computation time in ms, excluding acquisition wait |
 | `inference_latency_ms` | Model inference active time in ms |
@@ -96,7 +96,7 @@ For S=L=1s, P5's mode-energy approximation is E_mJ=P_active_mW*t_active_s+P_list
 
 ## 5. CSV schema and ownership
 
-Host creates header and row before publishing model. Column order is fixed by the following header. Both sides preserve every column and all other rows. Empty field means unknown/not available. Do not use 0 for missing raw values. Fractions (F1/accuracy) use 0–1. All IDs are strings except trial_num (1-based). Status tokens lowercase. No extra rows from hardware.
+Host creates header and row before publishing model. Use the following column order. Readers also accept this order with only `peak_ram_bytes` omitted. Both sides preserve every column and all other rows. Empty field means unknown/not available. Do not use 0 for missing raw values. Fractions (F1/accuracy) use 0–1. All IDs are strings except trial_num (1-based). Status tokens lowercase. No extra rows from hardware.
 
 ```csv
 run_id,study_id,trial_num,attempt_id,platform,architecture_id,L_s,S_s,mel_bins,MACs,params,model_hash,estimated_ram_bytes,violation_ratio,penalty_energy_mj,trial_status,measurement_status,RAM_pass,peak_ram_bytes,flash_bytes,logmel_latency_ms,inference_latency_ms,latency_ms,energy_mj,energy_source,measurement_time_s,measurement_failure_reason,valid_candidate,skipped,training_status,training_cache_hit,val_accuracy_fp32,val_accuracy,macro_f1,test_accuracy,test_macro_f1,epochs,training_time_s,total_trial_time_s,objective_f1,objective_energy_mj,training_failure_reason,restart_count
@@ -122,7 +122,7 @@ These are illustrative, not benchmark data; update the existing full row, not a 
 | USB/SSH disconnected | error | (blank) | (blank) | (blank) | connection_error |
 | Host timeout | error | (blank) | (blank) | (blank) | timeout |
 
-Fill all available raw metrics, including separate latency components; never write penalty energy into energy_mj. Host computes penalty independently: `max(P_mW)*S_s*(2+estimated_ram_bytes/ram_reference_bytes)`. Host returns F1=0 and penalty energy to Optuna for invalid trials. Hardware need not implement that formula.
+Fill all available raw metrics, including separate latency components; never write penalty energy into energy_mj. For confirmed RAM failure the objective is F1 zero and energy `2 * max(platform_power_mw) * S_s * max(1.01, r)` mJ, where `r = estimated_ram_bytes / (1024 * ram_platform_kib[platform])`. The 1.01 floor sets the penalty when the estimate understates a confirmed failure. Other invalid outcomes retain `max(platform_power_mw) * S_s * (2 + r)`. The maximum uses the fixed study configuration. A terminal `RAM_pass=1` confirms fit even above the estimated limit; `0` confirms failure, and an empty flag leaves fit unknown. Hardware need not implement that formula.
 
 ## 6. Shared CSV safety — important
 

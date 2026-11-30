@@ -3,7 +3,7 @@ application:
   S_s: 1.0
   energy_limit_mj: null
   platform_power_mw: {RP2040: 100, ESP32-S3: 225, Pi4: 7500}
-  ram_platform_kib: {RP2040: 256, ESP32-S3: 512, Pi4: 4194304}
+  ram_platform_kib: {RP2040: 225, ESP32-S3: 8192, Pi4: 4194304}
   weights_in_ram: {RP2040: false, ESP32-S3: false, Pi4: true}
   fixed_runtime_overhead_bytes: {RP2040: 0, ESP32-S3: 0, Pi4: 0}
 environment:
@@ -50,4 +50,4 @@ quantization:
   representative_samples: 200
 proxy:
   macs_per_ms: {RP2040: 4500, ESP32-S3: 70000, Pi4: 1500000}
-  frontend_ms_64: {RP2040: 460, ESP32-S3: 62, Pi4: 5}
+  frontend_ms_64: {RP2040: 460, ESP32-S3: 67, Pi4: 10}

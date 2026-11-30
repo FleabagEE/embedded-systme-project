@@ -98,6 +98,61 @@ class Contract(unittest.TestCase):
         self.assertAlmostEqual(hypervolume(points, 10), 0.58)
         self.assertEqual(hypervolume([], 10), 0)
 
+    def test_ram_evidence_and_penalty(self):
+        from nas.protocol import ram_fit, penalty_values
+
+        self.cfg["environment"]["measurement"] = "HIL"
+        app = self.cfg["application"]
+        capacity = app["ram_platform_kib"]["Pi4"] * 1024
+        ref = max(app["platform_power_mw"].values()) * app["S_s"]
+        for ratio in (0.5, 1.5):
+            pending = dict(self.initial, estimated_ram_bytes=str(int(ratio * capacity)))
+            self.assertEqual(ram_fit(pending, self.cfg), ratio <= 1)
+            for flag in ("1", True, "0", False, ""):
+                row = dict(
+                    pending,
+                    measurement_status="valid",
+                    RAM_pass=flag,
+                    latency_ms="3",
+                    logmel_latency_ms="2",
+                    inference_latency_ms="1",
+                    energy_mj="10",
+                    energy_source="measured",
+                )
+                row.pop("peak_ram_bytes")
+                fit = True if flag in ("1", True) else False if flag in ("0", False) else None
+                self.assertIs(ram_fit(row, self.cfg), fit)
+                self.assertEqual(feasible(row, self.cfg), fit is True)
+                if fit is False:
+                    self.assertEqual(
+                        penalty_values(row, self.cfg),
+                        (max(1.01, ratio), 2 * ref * max(1.01, ratio)),
+                    )
+                self.assertEqual(
+                    penalty_values(row, self.cfg),
+                    penalty_values(dict(row, peak_ram_bytes="999999999"), self.cfg),
+                )
+            for reason in ("connection_error", "timeout", "deployment_error"):
+                row = dict(pending, measurement_status="error", measurement_failure_reason=reason)
+                self.assertIsNone(ram_fit(row, self.cfg))
+                self.assertFalse(feasible(row, self.cfg))
+                self.assertEqual(penalty_values(row, self.cfg), (ratio, ref * (2 + ratio)))
+
+    def test_optional_peak_column_round_trip(self):
+        columns = [k for k in COLUMNS if k != "peak_ram_bytes"]
+        with self.report.path.open("w", newline="") as out:
+            writer = csv.DictWriter(out, columns)
+            writer.writeheader()
+            writer.writerow({k: self.initial[k] for k in columns})
+        (pending,) = self.report.read()
+        self.assertEqual(pending["peak_ram_bytes"], "")
+        updates = proxy(pending, self.cfg, 100)
+        updates.pop("peak_ram_bytes")
+        row = self.report.measurement(pending, updates)
+        self.assertTrue(feasible(row, self.cfg))
+        self.assertEqual(self.report.path.read_text().splitlines()[0], ",".join(columns))
+        self.assertEqual(self.report.read(), [row])
+
     def test_timeout_racing_a_readback_conflict_halts(self):
         with patch.object(
             self.report, "measurement", side_effect=Conflict("CSV read-back conflict")
@@ -159,7 +214,7 @@ class Contract(unittest.TestCase):
         path = study / "config.txt"
         snapshot = yaml.safe_load(path.read_text())
         snapshot["settings"]["environment"].update(legacy)
-        snapshot.pop("objective_policy")  # Pre-migration study.
+
         path.write_text(yaml.safe_dump(snapshot))
         original = path.read_bytes()
         with patch(
@@ -189,6 +244,10 @@ class Contract(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "objective_policy"):
                 setup(study, cfg, data)
         self.assertEqual(original, path.read_bytes())
+        snapshot.pop("objective_policy")
+        path.write_text(yaml.safe_dump(snapshot))
+        with self.assertRaisesRegex(ValueError, "objective_policy"):
+            setup(study, cfg, data)
 
     def test_live_and_stale_host_lock(self):
         import subprocess
@@ -664,6 +723,53 @@ class Integration(unittest.TestCase):
         self.assertEqual(row["objective_energy_mj"], row["penalty_energy_mj"])
         self.assertFalse((folder / "trial_001_dummy.tflite").exists())
 
+    def test_hil_fit_overrides_high_estimate_without_peak_header(self):
+        import copy
+        from nas.train import train
+
+        cfg = copy.deepcopy(self.cfg)
+        cfg["environment"].update(measurement="HIL", trials=1, run_name="overestimate")
+        cfg["search"].update(platforms=["RP2040"], mel_bins=[64])
+        cfg["application"]["ram_platform_kib"]["RP2040"] = 1
+        cfg["training"]["epochs"] = 1
+        folder = self.root / "communications/overestimate"
+
+        def worker_and_train(*args, **kwargs):
+            initial = args[4]
+            self.assertGreater(float(initial["violation_ratio"]), 1)
+            report = Report(folder, initial["run_id"])
+            columns = [k for k in COLUMNS if k != "peak_ram_bytes"]
+            with report.path.open("w", newline="") as f:
+                writer = csv.DictWriter(f, columns)
+                writer.writeheader()
+                writer.writerow({k: initial[k] for k in columns})
+            report.measurement(
+                initial,
+                dict(
+                    measurement_status="valid",
+                    RAM_pass=True,
+                    logmel_latency_ms=10,
+                    inference_latency_ms=20,
+                    latency_ms=30,
+                    energy_mj=100,
+                    energy_source="measured",
+                ),
+            )
+            return train(*args, **kwargs)
+
+        with patch("nas.run.ROOT", self.root), patch("nas.run.datasets", return_value=self.data):
+            with patch("nas.run.train", worker_and_train):
+                run(cfg)
+            saved = (folder / "report.csv").read_bytes()
+            run(cfg)
+            self.assertEqual(saved, (folder / "report.csv").read_bytes())
+        with (folder / "report.csv").open() as f:
+            (row,) = csv.DictReader(f)
+        self.assertNotIn("peak_ram_bytes", row)
+        self.assertEqual((row["valid_candidate"], row["epochs"], row["skipped"]), ("1", "1", "0"))
+        self.assertEqual(row["objective_energy_mj"], row["energy_mj"])
+        self.assertEqual(row["objective_f1"], row["macro_f1"])
+
     def test_external_result_at_epoch_boundary(self):
         import copy
 
@@ -707,6 +813,12 @@ class Integration(unittest.TestCase):
             (row["epochs"], row["skipped"], row["training_status"]), ("1", "1", "canceled")
         )
         self.assertEqual(row["test_accuracy"], "")
+        from nas.protocol import penalty_values
+
+        ratio, energy = penalty_values(row, cfg)
+        self.assertEqual(float(row["violation_ratio"]), ratio)
+        self.assertEqual(float(row["objective_energy_mj"]), energy)
+        self.assertEqual(float(row["objective_f1"]), 0)
         self.assertIn("Hardware stopped training after 1 epochs", (folder / "nas.log").read_text())
         self.assertFalse((folder / "trial_001_trained.tflite").exists())
 

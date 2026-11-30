@@ -19,6 +19,10 @@ from .data import CLASS_NAMES, datasets, representative, sha
 from .model import activation_peak, build, export, macs
 from .protocol import (
     COLUMNS,
+    LEGACY_POLICY,
+    OBJECTIVE_POLICY,
+    penalty_values,
+    ram_fit,
     constraint_failure,
     Conflict,
     Report,
@@ -96,10 +100,6 @@ def differences(saved, current, path):
         yield f"{path}: saved {saved!r}, current {current!r}"
 
 
-# Increment on incompatible changes to objective definitions or penalty semantics.
-OBJECTIVE_POLICY = "validation-macro-f1-window-energy-ram-penalty-v1"
-
-
 def setup(folder, cfg, data):
     path = folder / "config.txt"
     fingerprints = {m: d["fingerprint"] for m, d in data.items()}
@@ -112,7 +112,7 @@ def setup(folder, cfg, data):
             *differences(semantic(saved["settings"]), semantic(cfg), "settings"),
             *differences(saved["cache_fingerprints"], fingerprints, "cache_fingerprints"),
             *differences(
-                saved.get("objective_policy", "validation-macro-f1-window-energy-ram-penalty-v1"),
+                saved.get("objective_policy", LEGACY_POLICY),
                 OBJECTIVE_POLICY,
                 "objective_policy",
             ),
@@ -189,7 +189,11 @@ def reconcile(report, store, folder, schedule, cfg):
             if (
                 row != entry["before_final"]
                 or final["trial_status"] != "finalized"
-                or any(row[k] != final[k] for k in immutable if k != "trial_status")
+                or any(
+                    row[k] != final[k]
+                    for k in immutable
+                    if k not in {"trial_status", "violation_ratio", "penalty_energy_mj"}
+                )
             ):
                 raise Conflict("Interrupted finalization conflicts with current CSV")
             verify_outcome(final, cfg)
@@ -327,8 +331,6 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
         else:
             request["ram_estimator"] = "ratio_fallback_1"
         logger.error("%s Dummy export failed: %s", label, error)
-    ratio = ram / (app["ram_platform_kib"][board] * 1024) if ram is not None else 1.0
-    penalty = max(app["platform_power_mw"].values()) * app["S_s"] * (2 + ratio)
     initial = dict.fromkeys(COLUMNS, "")
     initial.update(fields({k: request[k] for k in COLUMNS if k in request}))
     initial.update(
@@ -336,8 +338,6 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
             dict(
                 study_id=study_id,
                 estimated_ram_bytes=ram,
-                violation_ratio=ratio,
-                penalty_energy_mj=penalty,
                 model_hash=request.get("dummy_sha256"),
                 trial_status="active",
                 measurement_status="error" if error else "pending",
@@ -346,6 +346,12 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
             )
         )
     )
+    ratio, penalty = penalty_values(initial, cfg)
+    initial.update(fields(dict(violation_ratio=ratio, penalty_energy_mj=penalty)))
+    if not error:
+        logger.info(
+            "%s Estimated RAM fit=%s while measurement pending", label, ram_fit(initial, cfg)
+        )
     if old:
         if (
             old["architecture_id"] != arch_id
@@ -407,7 +413,6 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist, re
     ds = data[request["mel_bins"]]
     samples = ds["calibration"]
     trained_path = folder / f"trial_{number:03}_trained.tflite"
-    penalty = float(initial["penalty_energy_mj"])
     published = time.monotonic()
     label = trial_label(number, env["trials"])
     if not error and env["measurement"] == "proxy":
@@ -441,7 +446,7 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist, re
                     label,
                     env["skip_training"],
                     "stop active training" if env["skip_training"] else "continue training",
-                    display(row, "violation_ratio penalty_energy_mj"),
+                    "violation_ratio=%s penalty_energy_mj=%s" % penalty_values(row, cfg),
                 )
         return row
 
@@ -505,11 +510,14 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist, re
         )
     measured = settle(ended)
     valid = feasible(measured, cfg) and stats["training_status"] == "completed"
+    ratio, penalty = penalty_values(measured, cfg)
     final = {
         **measured,
         **fields(
             dict(
                 **stats,
+                violation_ratio=ratio,
+                penalty_energy_mj=penalty,
                 trial_status="finalized",
                 valid_candidate=int(valid),
                 objective_f1=stats["macro_f1"] if valid else 0.0,
