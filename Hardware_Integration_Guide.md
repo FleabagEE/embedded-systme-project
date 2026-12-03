@@ -1,5 +1,14 @@
 # Hardware integration guide — Platform-Aware Audio NAS
 
+## Window and cadence contract
+
+For each attempt, check `audio_samples = 16000 * L_s`, `time_frames = 1 + floor(audio_samples/160)` (centered FFT 512), and interpreter input `[1, time_frames, mel_bins, 1]`. Legacy one-second requests can derive the sample count from `frontend.L_s` and the frame count from `frontend.frames`. Apply that cache's per-bin mean, standard deviation and epsilon before quantizing with this model's scale and zero point.
+
+Acquire L seconds for the first prediction and release every S seconds thereafter. For S<L retain the overlapping samples in a rolling buffer; for S>L skip the gap between windows. Measure frontend and inference computation for the full requested input, excluding initial audio acquisition wait. Compare their summed milliseconds with `1000*S_s`. Integrate energy over the agreed release period, including listening/idle time, and identify measured versus estimated energy. Over-deadline work cannot sustain that cadence. Check the actual allocation, including live PCM, FFT/log-mel buffers and arena; the host estimate assumes only extra PCM16 capacity beyond one second plus the actual graph and baseline overhead.
+
+Verify supported input lengths, mel sizes, buffering and timing with the selected worker before a HIL campaign. This protocol has no machine-readable capability handshake. If the requested frontend or cadence is unsupported, return terminal `error` with reason `unsupported_frontend_configuration`; leave RAM_pass empty unless allocation was independently verified. Never substitute a one-second frontend or classify an unsupported configuration as a RAM overflow.
+
+
 Audience: hardware measurement partner. This is the host/hardware interface contract, not a request to rewrite firmware. The NAS host runs in Colab; the hardware worker runs on the computer connected to RP2040, ESP32-S3 and Raspberry Pi 4. The NAS host handles training and Optuna. Your worker only receives a dummy INT8 model and returns hardware measurements. Both sides use the same `report.csv`.
 
 ## 1. Setup and paths
@@ -122,7 +131,7 @@ These are illustrative, not benchmark data; update the existing full row, not a 
 | USB/SSH disconnected | error | (blank) | (blank) | (blank) | connection_error |
 | Host timeout | error | (blank) | (blank) | (blank) | timeout |
 
-Fill all available raw metrics, including separate latency components; never write penalty energy into energy_mj. For confirmed RAM failure the objective is F1 zero and energy `2 * max(platform_power_mw) * S_s * max(1.01, r)` mJ, where `r = estimated_ram_bytes / (1024 * ram_platform_kib[platform])`. The 1.01 floor sets the penalty when the estimate understates a confirmed failure. Other invalid outcomes retain `max(platform_power_mw) * S_s * (2 + r)`. The maximum uses the fixed study configuration. A terminal `RAM_pass=1` confirms fit even above the estimated limit; `0` confirms failure, and an empty flag leaves fit unknown. Hardware need not implement that formula.
+Fill all available raw metrics, including separate latency components; never write penalty energy into energy_mj. For confirmed RAM failure the objective is F1 zero and energy `2 * E_ref * max(1.01, r)` mJ, where `r = estimated_ram_bytes / (1024 * ram_platform_kib[platform])`. The 1.01 floor sets the penalty when the estimate understates a confirmed failure. Other confirmed hardware violations retain `E_ref * (2 + r)`. The effective reference E_ref (mJ) is the positive `application.energy_reference_mj` override or, with null, the maximum **selected** platform power (mW) times stride (s). Penalties and normalized hypervolume use this same study-wide reference. A terminal `RAM_pass=1` confirms fit even above the estimated limit; `0` confirms failure, and an empty flag leaves fit unknown. Measurement errors and malformed or insufficient telemetry finalize the slot as Optuna FAIL with blank objectives and no constraint observation. A training or evaluation failure also yields FAIL unless an independent hardware constraint is confirmed. A proven hardware violation yields constrained COMPLETE even if training was skipped or failed. NAS owns finalization.
 
 ## 6. Shared CSV safety — important
 
@@ -131,7 +140,7 @@ Google Drive sync is not a distributed database. Both processes must implement i
 ## 7. Before first real NAS run
 
 - Confirm both 64 and 128 mel frontend support on all selected platforms; if 128 is not ready, tell host to restrict HIL search to 64. Confirm exact time frames, FFT=512, 16 kHz, window=25 ms, hop=10 ms, centering/padding, mel filterbank, log and normalization/quantization match training cache. CREST upstream default is 2s/64 mel/201 frames, which is not automatically compatible with our 1s input.
-- Confirm RAM policy and weight storage per board; provide fixed runtime overhead (including log-mel buffers) for host penalty estimate, optionally per mel bins. Penalty normalization references 256 KiB, 512 KiB, 4 GiB are not actual available memory.
+- Confirm RAM policy and weight storage per board; provide fixed runtime overhead (including log-mel buffers) for host penalty estimate, optionally per mel bins. RP2040 uses exactly 225000 bytes (219.7265625 KiB) with 84580 bytes of overhead. ESP32-S3 uses a 4194304-byte PSRAM arena (4096 KiB) with 79072 bytes of overhead. These conservative 128-mel overhead estimates are added once to live activations and any RAM-resident weights. ESP32 internal SRAM is a separate resource. Pi4 retains its 4 GiB reference and zero fixed overhead.
 - Confirm measurement units and cadence; report calibrated mode-based estimate as estimated, actual window integration as measured. Agree on aggregation, repetitions and input conditions.
 - Run P5 E1 random-vs-trained check on about eight representative architectures across three boards; compare latency and arena, including residual and depthwise ops if available. If dummy measurements do not represent trained models, tell host before full search.
 - Run one shared-folder test each for valid, infeasible, error, timeout/late completion and restart with same trial number but new attempt ID. Confirm CSV fields survive both writers. Then run small real pilot. Do not claim HIL is ready solely because proxy succeeds.

@@ -1,4 +1,5 @@
 run_id: deef3621-f8ea-49f5-8dec-8834ea2fbf06
+objective_policy: validation-macro-f1-window-energy-hil-outcomes-v3
 settings:
   application:
     L_s: 1.0
@@ -9,16 +10,16 @@ settings:
       ESP32-S3: 225
       Pi4: 7500
     ram_platform_kib:
-      RP2040: 256
-      ESP32-S3: 512
+      RP2040: 219.7265625
+      ESP32-S3: 4096
       Pi4: 4194304
     weights_in_ram:
       RP2040: false
       ESP32-S3: false
       Pi4: true
     fixed_runtime_overhead_bytes:
-      RP2040: 0
-      ESP32-S3: 0
+      RP2040: 84580
+      ESP32-S3: 79072
       Pi4: 0
   environment:
     host: local

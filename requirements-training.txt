@@ -1,4 +1,4 @@
-# Python 3.11 locally; Colab supports Python 3.11 and 3.12.
+# Colab NAS uses Python 3.11. Other environments may use the Python 3.12 pins.
 tensorflow==2.15.1; python_version == "3.11"
 keras==2.15.0; python_version == "3.11"
 tensorflow==2.19.1; python_version == "3.12"

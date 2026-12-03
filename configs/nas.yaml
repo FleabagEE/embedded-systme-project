@@ -1,11 +1,14 @@
 application:
-  L_s: 1.0
-  S_s: 1.0
+  L_s: 1.0  # Audio context, 0.032–4 s, exact samples at 16 kHz
+  S_s: 1.0  # Release period, 0.0000625–60 s
   energy_limit_mj: null
-  platform_power_mw: {RP2040: 100, ESP32-S3: 225, Pi4: 7500}
-  ram_platform_kib: {RP2040: 225, ESP32-S3: 8192, Pi4: 4194304}
-  weights_in_ram: {RP2040: false, ESP32-S3: false, Pi4: true}
-  fixed_runtime_overhead_bytes: {RP2040: 0, ESP32-S3: 0, Pi4: 0}
+  energy_reference_mj: null  # auto: largest selected platform power (mW) times S_s
+  platform_power_mw: [100, 225, 7500]
+  # ESP32-S3 reference is the PSRAM arena capacity.
+  ram_platform_kib: [219.7265625, 4096, 4194304]
+  weights_in_ram: [false, false, true]
+  # Conservative runtime overhead estimates based on the 128-mel frontend.
+  fixed_runtime_overhead_bytes: [84580, 79072, 0]
 environment:
   host: colab
   measurement: proxy
@@ -18,6 +21,7 @@ environment:
   measurement_timeout_s: 120
   poll_interval_s: 2
   resume: true
+  training_cache_dir: null  # Optional shared artifact cache across compatible runs
   training_cache: true
   run_name: audio_nas
   dataset_drive_path: /content/drive/MyDrive/EmbeddedSystem/UrbanSound8K
@@ -37,7 +41,7 @@ search:
 training:
   epochs: 55
   patience: 8
-  monitor: val_loss
+  monitor: val_acc
   batch_size: 128
   optimizer: Adam
   learning_rate: 0.001
@@ -49,5 +53,5 @@ quantization:
   mode: int8_ptq
   representative_samples: 200
 proxy:
-  macs_per_ms: {RP2040: 4500, ESP32-S3: 70000, Pi4: 1500000}
-  frontend_ms_64: {RP2040: 460, ESP32-S3: 67, Pi4: 10}
+  macs_per_ms: [4500, 70000, 1500000]
+  frontend_ms_64: [460, 67, 10]

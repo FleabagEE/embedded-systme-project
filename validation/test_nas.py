@@ -45,6 +45,219 @@ class Contract(unittest.TestCase):
         )
         self.report.change(1, None, self.initial)
 
+    def config_with(self, settings):
+        path = self.folder / "settings.yaml"
+        path.write_text(json.dumps(settings))
+        return load_config(path)
+
+    def test_platform_config_resolution(self):
+        from nas.config import PLATFORM_FIELDS, board_value
+        from nas.protocol import energy_reference
+
+        default = self.config_with({})
+        for boards in (
+            ["RP2040"],
+            ["ESP32-S3", "Pi4"],
+            ["Pi4", "ESP32-S3"],
+            ["Pi4", "RP2040", "ESP32-S3"],
+        ):
+            with self.subTest(boards=boards):
+                cfg = self.config_with({"search": {"platforms": boards}})
+                for section, keys in PLATFORM_FIELDS.items():
+                    for key in keys:
+                        self.assertEqual(list(cfg[section][key]), boards)
+                        self.assertEqual(
+                            cfg[section][key],
+                            {b: default[section][key][b] for b in boards},
+                        )
+        settings = {
+            "search": {"platforms": ["Pi4", "ESP32-S3"], "mel_bins": [64, 128]},
+            "application": {
+                "platform_power_mw": [7000, 300],
+                "weights_in_ram": [True, {"64": False, "128": True}],
+                "fixed_runtime_overhead_bytes": [0, {"64": 111, "128": 222}],
+            },
+        }
+        cfg = self.config_with(settings)
+        self.assertEqual(energy_reference(cfg), 7000)
+        self.assertEqual(cfg["application"]["platform_power_mw"], {"Pi4": 7000, "ESP32-S3": 300})
+        self.assertEqual(
+            board_value(cfg["application"]["fixed_runtime_overhead_bytes"], "ESP32-S3", 128),
+            222,
+        )
+        self.assertIs(board_value(cfg["application"]["weights_in_ram"], "ESP32-S3", 64), False)
+        settings["application"]["platform_power_mw"] = {
+            "RP2040": 9000,
+            "Pi4": 7000,
+            "ESP32-S3": 300,
+        }
+        self.assertEqual(self.config_with(settings), cfg)
+        for section, override in [
+            ("search", {"platforms": []}),
+            ("search", {"platforms": ["Pi4", "Pi4"]}),
+            ("search", {"platforms": ["new"]}),
+            ("application", {"weights_in_ram": [1]}),
+            ("proxy", {"macs_per_ms": [1, 2]}),
+            ("application", {"ram_platform_kib": ["1 MiB"]}),
+            ("application", {"ram_platform_kib": [-1]}),
+            ("application", {"platform_power_mw": {"typo": 1, "Pi4": 1}}),
+            ("proxy", {"frontend_ms_64": {"RP2040": 1}}),
+            ("application", {"fixed_runtime_overhead_bytes": [{"128": 12}]}),
+            ("application", {"fixed_runtime_overhead_bytes": [1.5]}),
+            ("application", {"energy_reference_mj": 0}),
+            ("application", {"energy_reference_mj": "1 J"}),
+            ("application", {"energy_reference_mj": float("inf")}),
+            ("application", {"energy_reference_mj": True}),
+            ("training", {"monitor": "macro_f1"}),
+        ]:
+            with self.subTest(invalid=override), self.assertRaises(ValueError):
+                self.config_with({"search": {"platforms": ["Pi4"]}, section: override})
+
+    def test_reference_provenance_and_comparison(self):
+        import copy
+        import yaml
+        from nas.protocol import energy_reference, objective_fields, penalty_values
+        from nas.analysis import analyze
+        from nas.run import setup
+
+        cfg = self.config_with({"search": {"platforms": ["RP2040", "ESP32-S3"]}})
+        self.assertEqual(energy_reference(cfg), 225)
+        root = self.folder / "joint"
+        root.mkdir()
+        cfg["application"]["energy_reference_mj"] = 1000
+        data = {64: {"fingerprint": "cache"}}
+        run_id = setup(root, cfg, data)
+        snapshot = yaml.safe_load((root / "config.txt").read_text())
+        self.assertEqual(snapshot["resolved_energy_reference_mj"], 1000)
+        row = dict(
+            self.initial,
+            run_id=run_id,
+            platform="RP2040",
+            measurement_status="valid",
+            RAM_pass="1",
+            training_status="completed",
+            trial_status="finalized",
+            energy_source="proxy",
+            energy_mj="50",
+            latency_ms="3",
+            logmel_latency_ms="1",
+            inference_latency_ms="2",
+            macro_f1="0.5",
+            val_accuracy="0.5",
+            val_accuracy_fp32="0.5",
+            test_accuracy="0.5",
+            test_macro_f1="0.5",
+            epochs="1",
+            skipped="0",
+            training_time_s="1",
+            training_cache_hit="0",
+            restart_count="0",
+        )
+        self.assertEqual(penalty_values(dict(row, RAM_pass="0"), cfg), (1.01, 2020))
+        row.update(objective_fields(row, cfg))
+        Report(root, run_id).change(1, None, row)
+        separate = self.folder / "separate"
+        import shutil
+
+        shutil.copytree(root, separate)
+        snapshot["settings"]["environment"]["hw_selection"] = "separate"
+        (separate / "config.txt").write_text(yaml.safe_dump(snapshot))
+        table = self.folder / "analysis"
+        analyze([root, separate], table)
+        with (table / "progress.csv").open() as f:
+            for item in csv.DictReader(f):
+                self.assertAlmostEqual(float(item["hypervolume"]), 0.475)
+                self.assertEqual(float(item["energy_reference_mj"]), 1000)
+        snapshot["settings"]["application"]["energy_reference_mj"] = 500
+        snapshot["resolved_energy_reference_mj"] = 500
+        (separate / "config.txt").write_text(yaml.safe_dump(snapshot))
+        with self.assertRaisesRegex(ValueError, "energy references"):
+            analyze([root, separate], table)
+        for section, key, val in (
+            ("application", "energy_reference_mj", 500),
+            ("training", "monitor", "val_loss"),
+            ("search", "platforms", ["ESP32-S3", "RP2040"]),
+            ("application", "ram_platform_kib", {"RP2040": 300, "ESP32-S3": 4096}),
+        ):
+            changed = copy.deepcopy(cfg)
+            changed[section][key] = val
+            with self.assertRaisesRegex(ValueError, key):
+                setup(root, changed, data)
+        # A Phase 1 subset historically included inactive Pi4 power in its reference.
+        legacy = yaml.safe_load((root / "config.txt").read_text())
+        del legacy["settings"]["application"]["energy_reference_mj"]
+        legacy.pop("resolved_energy_reference_mj")
+        legacy["settings"]["application"]["platform_power_mw"]["Pi4"] = 7500
+        (root / "config.txt").write_text(yaml.safe_dump(legacy))
+        cfg["application"]["energy_reference_mj"] = None
+        with self.assertRaisesRegex(ValueError, "energy_reference_mj"):
+            setup(root, cfg, data)
+        cfg["application"]["energy_reference_mj"] = 7500
+        self.assertEqual(setup(root, cfg, data), run_id)
+
+    def test_monitor_restoration_and_cache(self):
+        from nas.train import train
+
+        data = {"fingerprint": "cache", "calibration_sha256": "cal"}
+        x = np.ones((2, 1), np.float32)
+        for split in ("train", "val", "test"):
+            data[split] = (x, np.zeros(2, np.int32))
+        model = tf.keras.Sequential([tf.keras.layers.Dense(1, use_bias=False, input_shape=(1,))])
+        monitors = []
+        exported = []
+
+        def fit(*args, callbacks, **kwargs):
+            early = callbacks[1]
+            monitors.append(early.monitor)
+            self.assertTrue(early.restore_best_weights)
+            for cb in callbacks:
+                cb.set_model(model)
+                cb.on_train_begin()
+            for epoch, (loss, acc) in enumerate([(0.3, 0.5), (0.4, 0.9), (0.8, 0.4)]):
+                model.set_weights([np.array([[epoch + 1]], np.float32)])
+                for cb in callbacks:
+                    cb.on_epoch_begin(epoch)
+                    cb.on_epoch_end(
+                        epoch,
+                        dict(loss=loss, accuracy=acc, val_loss=loss, val_accuracy=acc),
+                    )
+            for cb in callbacks:
+                cb.on_train_end()
+            model.set_weights(
+                [np.array([[99]], np.float32)]
+            )  # Exercise explicit pre-export restoration.
+
+        def export(model, samples):
+            exported.append(model.get_weights()[0].item())
+            return b"trained", None
+
+        with (
+            patch.object(model, "fit", side_effect=fit),
+            patch.object(model, "evaluate", return_value={"accuracy": 0.8}),
+            patch("nas.train.export", side_effect=export),
+            patch("nas.train.metrics", return_value=(0.8, 0.7)),
+        ):
+            hits = []
+            for monitor in ("val_acc", "val_accuracy", "val_loss"):
+                cfg = self.config_with({"training": {"monitor": monitor, "epochs": 3}})
+                stats, _ = train(
+                    model,
+                    data,
+                    x,
+                    cfg,
+                    self.initial,
+                    self.folder / "trained",
+                    self.folder / "cache",
+                    lambda: self.initial,
+                    lambda ended: None,
+                    lambda seconds: None,
+                )
+                self.assertEqual(stats["training_status"], "completed", stats)
+                hits.append(stats["training_cache_hit"])
+        self.assertEqual(monitors, ["val_accuracy", "val_loss"])
+        self.assertEqual(exported, [2, 1])
+        self.assertEqual(hits, [0, 1, 0])
+
     def test_terminal_and_late(self):
         for status in ("valid", "infeasible", "error"):
             initial = self.initial
@@ -97,6 +310,124 @@ class Contract(unittest.TestCase):
         self.assertEqual(pareto(points), [(0.5, 2), (0.8, 4), (0.9, 11)])
         self.assertAlmostEqual(hypervolume(points, 10), 0.58)
         self.assertEqual(hypervolume([], 10), 0)
+
+    def test_outcomes_live_and_replayed(self):
+        from optuna.trial import TrialState
+        from nas.protocol import objective_fields, verify_outcome, Conflict, RAM_POLICY
+
+        cfg = self.cfg
+        cfg["environment"]["measurement"] = "HIL"
+        cfg["application"]["energy_limit_mj"] = 100
+        base = dict(
+            self.initial,
+            RAM_pass="1",
+            measurement_status="valid",
+            trial_status="finalized",
+            training_status="completed",
+            energy_source="measured",
+            logmel_latency_ms="10",
+            inference_latency_ms="20",
+            latency_ms="30",
+            energy_mj="50",
+            macro_f1="0.7",
+            val_accuracy="0.8",
+            val_accuracy_fp32="0.8",
+            test_macro_f1="0.7",
+            test_accuracy="0.8",
+        )
+        cases = [
+            ({}, "feasible"),
+            (dict(RAM_pass="0", training_status="error"), "infeasible"),
+            (dict(inference_latency_ms="1000", latency_ms="1010"), "infeasible"),
+            (dict(energy_mj="101"), "infeasible"),
+            (dict(energy_mj="nan"), "failed"),
+            (dict(latency_ms="1050"), "failed"),
+            (dict(training_status="error"), "failed"),
+            (dict(macro_f1=""), "failed"),
+            (
+                dict(
+                    measurement_status="infeasible",
+                    measurement_failure_reason="latency_limit",
+                    latency_ms="",
+                ),
+                "failed",
+            ),
+        ]
+        for reason in (
+            "connection_error",
+            "USB disconnect",
+            "timeout",
+            "board_quarantined",
+            "dummy_export_error",
+        ):
+            cases.append(
+                (
+                    dict(
+                        measurement_status="error",
+                        measurement_failure_reason=reason,
+                        RAM_pass="0",
+                    ),
+                    "failed",
+                )
+            )
+        original = search.study(cfg, "joint", 0)
+        restored = search.study(cfg, "joint", 0)
+        options = search.choices(cfg, "joint")
+        for i, (updates, kind) in enumerate(cases, 1):
+            with self.subTest(updates=updates):
+                row = dict(base, trial_num=str(i), **updates)
+                row.update(objective_fields(row, cfg))
+                verify_outcome(row, cfg)
+                trial = original.ask()
+                params = {k: trial.suggest_categorical(k, v) for k, v in options.items()}
+                search.tell(original, trial, row)
+                search.replay(restored, options, params, row)
+                for frozen in (original.trials[-1], restored.trials[-1]):
+                    self.assertEqual(frozen.params, params)
+                    if kind == "failed":
+                        self.assertEqual(frozen.state, TrialState.FAIL)
+                        self.assertIsNone(frozen.values)
+                        self.assertNotIn("constraint_violation", frozen.user_attrs)
+                        self.assertNotIn("constraints", frozen.system_attrs)
+                        self.assertEqual(
+                            (row["objective_f1"], row["objective_energy_mj"]), ("", "")
+                        )
+                    else:
+                        self.assertEqual(frozen.state, TrialState.COMPLETE)
+                        self.assertEqual(
+                            frozen.user_attrs["constraint_violation"],
+                            int(kind == "infeasible"),
+                        )
+                        expected = (
+                            [0, float(row["penalty_energy_mj"])]
+                            if kind == "infeasible"
+                            else [0.7, 50]
+                        )
+                        self.assertEqual(frozen.values, expected)
+        legacy = dict(base, measurement_status="error")
+        legacy.update(objective_fields(legacy, cfg, RAM_POLICY))
+        verify_outcome(legacy, cfg, RAM_POLICY)
+        with self.assertRaises(Conflict):
+            verify_outcome(legacy, cfg)
+
+    def test_mcu_memory_limits(self):
+        from nas.protocol import ram_fit
+
+        app = self.cfg["application"]
+        for board, capacity, overhead in [
+            ("ESP32-S3", 4194304, 79072),
+            ("RP2040", 225000, 84580),
+        ]:
+            self.assertEqual(app["ram_platform_kib"][board] * 1024, capacity)
+            self.assertEqual(app["fixed_runtime_overhead_bytes"][board], overhead)
+            for delta in (0, 1):
+                row = dict(
+                    self.initial,
+                    platform=board,
+                    estimated_ram_bytes=str(capacity + delta),
+                )
+                self.assertEqual(ram_fit(row, self.cfg), delta == 0)
+                self.assertEqual(proxy(row, self.cfg, 2048)["RAM_pass"], int(delta == 0))
 
     def test_ram_evidence_and_penalty(self):
         from nas.protocol import ram_fit, penalty_values
@@ -165,7 +496,7 @@ class Contract(unittest.TestCase):
 
         path = self.folder / "settings.yaml"
         for override in (
-            {"application": {"L_s": 2}},
+            {"application": {"L_s": 2.00001}},
             {"search": {"platforms": ["unknown"]}},
             {"search": {"mel_bins": [40]}},
             {"environment": {"run_name": "../other"}},
@@ -192,7 +523,8 @@ class Contract(unittest.TestCase):
             )
         )
         self.assertEqual(
-            load_config(path)["application"]["weights_in_ram"]["RP2040"], {"64": False, "128": True}
+            load_config(path)["application"]["weights_in_ram"]["RP2040"],
+            {"64": False, "128": True},
         )
 
     def test_resume_compatibility(self):
@@ -218,7 +550,8 @@ class Contract(unittest.TestCase):
         path.write_text(yaml.safe_dump(snapshot))
         original = path.read_bytes()
         with patch(
-            "nas.run.versions", return_value={"git_sha": "second", "tensorflow": "original"}
+            "nas.run.versions",
+            return_value={"git_sha": "second", "tensorflow": "original"},
         ):
             with self.assertLogs("nas.progress", level="WARNING") as logs:
                 self.assertEqual(run_id, setup(study, cfg, data))
@@ -244,6 +577,12 @@ class Contract(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "objective_policy"):
                 setup(study, cfg, data)
         self.assertEqual(original, path.read_bytes())
+        from nas.protocol import RAM_POLICY
+
+        snapshot["objective_policy"] = RAM_POLICY
+        path.write_text(yaml.safe_dump(snapshot))
+        with self.assertRaisesRegex(ValueError, "objective_policy"):
+            setup(study, cfg, data)
         snapshot.pop("objective_policy")
         path.write_text(yaml.safe_dump(snapshot))
         with self.assertRaisesRegex(ValueError, "objective_policy"):
@@ -265,13 +604,181 @@ class Contract(unittest.TestCase):
         ) as host:
             try:
                 self.assertEqual(host.stdout.readline().strip(), "locked")
-                with self.assertRaisesRegex(Conflict, "holds the lock"), lock(path, blocking=False):
+                with (
+                    self.assertRaisesRegex(Conflict, "holds the lock"),
+                    lock(path, blocking=False),
+                ):
                     self.fail("second host acquired live lock")
             finally:
                 host.kill()
         self.assertTrue(path.exists())
         with lock(path, blocking=False):
             pass
+
+    def notebook_source(self, cell_id):
+        cells = json.loads((ROOT / "run_nas.ipynb").read_text())["cells"]
+        return "".join(next(c["source"] for c in cells if c["id"] == cell_id))
+
+    def test_notebook_form_matches_schema(self):
+        import ast
+        import yaml
+
+        form = self.notebook_source("nas-2")
+        defaults = yaml.safe_load((ROOT / "configs/nas.yaml").read_text())
+        controls = {line.split("=")[0].strip() for line in form.splitlines() if "#@param" in line}
+        tree = ast.parse(form)
+        settings = next(
+            n.value
+            for n in tree.body
+            if isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "SETTINGS" for t in n.targets)
+        )
+        self.assertEqual(
+            {k.value: {f.value for f in v.keys} for k, v in zip(settings.keys, settings.values)},
+            {s: set(fields) for s, fields in defaults.items()},
+        )
+        for fields in defaults.values():
+            self.assertFalse(set(fields) - controls)
+
+        def fill(**edits):
+            # Edit the form defaults exactly as the Colab controls would.
+            lines = [
+                line.split("=")[0] + "= " + repr(edits[line.split("=")[0].strip()])
+                if "#@param" in line and line.split("=")[0].strip() in edits
+                else line
+                for line in form.splitlines()
+            ]
+            scope = {}
+            exec("\n".join(lines), scope)
+            return self.config_with(scope["SETTINGS"])
+
+        self.assertEqual(fill(), load_config(ROOT / "configs/nas.yaml"))
+        boards = '["Pi4", "ESP32-S3"]'
+        cfg = fill(platforms=boards, platform_power_mw="[7100, 200]")
+        self.assertEqual(cfg["application"]["platform_power_mw"], {"Pi4": 7100, "ESP32-S3": 200})
+        self.assertEqual(cfg["application"]["ram_platform_kib"], {"Pi4": 4194304, "ESP32-S3": 4096})
+        with self.assertRaisesRegex(ValueError, "platform_power_mw"):
+            fill(platforms=boards, platform_power_mw="[1]")
+        with self.assertRaisesRegex(ValueError, "platforms"):
+            fill(platforms="Pi4,")
+        with self.assertRaisesRegex(ValueError, "feature_cache_dir"):
+            fill(feature_cache_dir="42")
+
+    def test_notebook_python_bootstrap(self):
+        from contextlib import nullcontext
+        import os
+        import subprocess
+        import sys
+
+        checkout = self.folder / "repo"
+        checkout.mkdir()
+        training = checkout / "requirements-training.txt"
+        colab = checkout / "requirements-colab.txt"
+        training.write_text("PyYAML")
+        colab.write_text("-r requirements-training.txt")
+        venv = self.folder / "venv"
+        python = venv / "bin/python"
+        calls = []
+        version_ok = True
+
+        def execute(*cmd, **kwargs):
+            calls.append(cmd)
+            if len(cmd) > 1 and cmd[1] == "venv":
+                python.parent.mkdir(parents=True)
+                python.touch()
+                (venv / "pyvenv.cfg").touch()
+
+        scope = dict(
+            CHECKOUT=checkout,
+            venv=venv,
+            require_gpu=True,
+            uv_version="0.8.22",
+            target_python="3.11",
+            Path=Path,
+            os=os,
+            subprocess=subprocess,
+            sys=sys,
+            json=json,
+            SETTINGS={},
+            execute=execute,
+            checkout_lock=lambda **kw: nullcontext(),
+        )
+
+        def output(args, **kwargs):
+            return str(venv) if version_ok else ""
+
+        def run_setup():
+            calls.clear()
+            exec(self.notebook_source("nas-5"), scope)
+            self.addCleanup(scope["config"].unlink, missing_ok=True)
+            self.assertTrue(any(cmd[1:3] == ("pip", "check") for cmd in calls))
+            self.assertTrue(
+                any(cmd[:4] == (python, "-u", "run_nas.py", "resolve") for cmd in calls)
+            )
+            return any("-r" in cmd for cmd in calls)
+
+        with patch.object(subprocess, "check_output", side_effect=output):
+            self.assertTrue(run_setup())
+            self.assertTrue(any(cmd[1:] == ("python", "install", "3.11") for cmd in calls))
+            self.assertTrue(
+                any(
+                    cmd[1:] == ("venv", "--managed-python", "--python", "3.11", venv)
+                    for cmd in calls
+                )
+            )
+            self.assertFalse(run_setup())
+            self.assertFalse(any(len(cmd) > 1 and cmd[1] == "venv" for cmd in calls))
+            for req in (training, colab):
+                req.write_text(req.read_text() + "\n# changed")
+                self.assertTrue(run_setup())
+            version_ok = False
+            self.assertTrue(run_setup())
+            self.assertTrue(any(self.folder.glob("venv.old-*")))
+            gpu_probe = next(cmd[2] for cmd in calls if cmd[:2] == (python, "-c"))
+            with patch.object(tf.config, "list_physical_devices", return_value=[]), patch.object(
+                sys, "argv", ["probe", "True"]
+            ), patch.object(tf, "__version__", "2.15.1"):
+                with self.assertRaisesRegex(SystemExit, "GPU requested"):
+                    exec(gpu_probe, {})
+                sys.argv[1] = "False"
+                exec(gpu_probe, {})
+            calls.clear()
+            exec(self.notebook_source("nas-6"), scope)
+            self.assertEqual(
+                calls, [(python, "-u", "run_nas.py", "check", "--config", scope["config"])]
+            )
+            (venv / "pyvenv.cfg").unlink()
+            with self.assertRaisesRegex(RuntimeError, "Refusing to replace"):
+                run_setup()
+            with self.assertRaisesRegex(RuntimeError, "Complete environment setup"):
+                scope["nas"]("run")
+        self.assertIn('nas("prepare")', self.notebook_source("nas-7"))
+        self.assertIn('nas("run")', self.notebook_source("nas-8"))
+
+    def test_cli_resolve_and_check_do_not_train(self):
+        from contextlib import redirect_stdout
+        import io
+        import sys
+        import run_nas
+
+        for command in ("resolve", "check"):
+            output = io.StringIO()
+            with (
+                patch.object(sys, "argv", ["run_nas.py", command]),
+                redirect_stdout(output),
+                patch("nas.run.run") as train,
+                patch("nas.data.datasets") as datasets,
+            ):
+                run_nas.main()
+                train.assert_not_called()
+                datasets.assert_not_called()
+            if command == "resolve":
+                resolved = json.loads(output.getvalue())
+                self.assertEqual(
+                    resolved["settings"]["application"]["ram_platform_kib"]["RP2040"],
+                    219.7265625,
+                )
+                self.assertEqual(resolved["resolved_energy_reference_mj"], 7500)
 
     def test_notebook_streams_failure_and_interrupts_child(self):
         import os
@@ -322,10 +829,39 @@ class Contract(unittest.TestCase):
         from nas.protocol import lock
 
         with patch(
-            "nas.protocol.fcntl.flock", side_effect=[OSError(errno.EOPNOTSUPP, "unsupported"), None]
+            "nas.protocol.fcntl.flock",
+            side_effect=[OSError(errno.EOPNOTSUPP, "unsupported"), None],
         ) as flock:
             with lock(self.folder / "remote.lock", blocking=False):
                 self.assertEqual(flock.call_count, 2)
+
+    def test_window_stride_configuration_and_proxy(self):
+        from nas.audio import frame_count, window_samples
+        from nas.protocol import energy_reference
+
+        row = dict(self.initial, platform="ESP32-S3", MACs="70000")
+        for length, frames in [(0.5, 51), (1.0, 101), (1.5, 151), (2.0, 201)]:
+            for stride in (0.25, 0.5, 1.0, 1.5, 2.0):
+                cfg = self.config_with({"application": {"L_s": length, "S_s": stride}})
+                self.assertEqual(frame_count(window_samples(length)), frames)
+                result = proxy(row, cfg, 1024)
+                front = 67 * frames / 101
+                self.assertAlmostEqual(result["logmel_latency_ms"], front)
+                active = (front + 1) / 1000
+                self.assertAlmostEqual(
+                    result["energy_mj"], 225 * (active + 0.25 * (stride - active))
+                )
+                self.assertEqual(energy_reference(cfg), 7500 * stride)
+        late = proxy(dict(row, MACs="140000000"), cfg, 1024)
+        self.assertEqual(late["measurement_failure_reason"], "latency_limit")
+        self.assertAlmostEqual(late["energy_mj"], 225 * late["latency_ms"] / 1000)
+        for k, vals in {
+            "L_s": [0, -1, 0.50001, 4.1, float("nan"), float("inf")],
+            "S_s": [0, -1, 61, float("nan"), float("inf")],
+        }.items():
+            for v in vals:
+                with self.assertRaisesRegex(ValueError, k):
+                    self.config_with({"application": {k: v}})
 
     def test_allocation(self):
         self.cfg["environment"].update(hw_selection="separate", trials=8)
@@ -347,6 +883,143 @@ class Integration(unittest.TestCase):
         cls.addClassCleanup(cls.datapatch.stop)
         cls.cfg["search"]["mel_bins"] = [64, 128]
         cls.data = datasets(cls.cfg)
+
+    def test_legacy_one_second_feature_identity(self):
+        import shutil
+        from nas.config import digest
+        from nas.data import read_cache
+
+        for mel, expected in [
+            (64, "a2405da37f7c86cda94e4d08a490231821dfa9184973bf974f6c3c5af240ab8c"),
+            (128, "804d2825f3a5f1846978e31e5bf6374ffe80016aab300aa7eaffdd4053d2d75c"),
+        ]:
+            ds = self.data[mel]
+            spec = frontend(mel, 1.0)
+            self.assertEqual(digest(spec), expected)
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp) / "legacy"
+                shutil.copytree(ds["folder"], folder)
+                file = folder / "manifest.json"
+                manifest = json.loads(file.read_text())
+                manifest.pop("audio_samples", None)
+                file.write_text(json.dumps(manifest))
+                self.assertEqual(read_cache(folder, spec)["fingerprint"], ds["fingerprint"])
+                manifest["audio_samples"] = 8000
+                file.write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(ValueError, "sample/frame"):
+                    read_cache(folder, spec)
+
+    def test_dynamic_features_models_and_archive(self):
+        import copy
+        from nas.data import crops, extract, package_cache, stage_cache
+
+        cfg = copy.deepcopy(self.cfg)
+        cfg["search"]["mel_bins"] = [64]
+        clip = next((self.raw / "audio/fold1").glob("*.wav"))
+        baseline = self.data[64]["fingerprint"]
+        fingerprints = set()
+        for i, (length, frames) in enumerate([(0.5, 51), (1.5, 151), (2.0, 201)]):
+            cfg["application"]["L_s"] = length
+            ds = datasets(cfg)[64]
+            fingerprints.add(ds["fingerprint"])
+            self.assertNotEqual(ds["fingerprint"], baseline)
+            self.assertEqual(ds["train"][0].shape, (240, frames, 64, 1))
+            samples = representative(ds, 200)
+            self.assertEqual(samples.shape, (200, frames, 64, 1))
+            (wave,) = crops(clip, clip.name, False, round(16000 * length))
+            self.assertEqual(len(wave), round(16000 * length))
+            if length > 1:
+                self.assertEqual((wave[0], wave[-1]), (0.0, 0.0))
+            self.assertEqual(extract(wave, 64).shape, (frames, 64))
+            ops = [["SC", "DW", "IR2"], ["IR4", "DW", "SC"], ["DW", "IR2", "IR4"]][i]
+            model = build(
+                samples.shape[1:],
+                [dict(conv=c, width=16, blocks=1, kernel=[3, 3]) for c in ops],
+                42,
+            )
+            self.assertGreater(macs(model), 0)
+            _, runner = export(model, samples)
+            self.assertEqual(runner(samples[:1]).shape, (1, 10))
+            self.assertGreater(activation_peak(runner), frames * 64)
+            if length == 1.5:
+                archive = package_cache(ds["folder"], self.root / "dynamic-export")
+                self.assertIn("24000samples", archive.name)
+                staged = stage_cache(
+                    archive, self.root / "dynamic-staged", frontend(64, length), None
+                )
+                np.testing.assert_array_equal(samples, staged["calibration"])
+        self.assertEqual(len(fingerprints), 3)
+
+    def test_stride_changes_only_measurement_and_resume(self):
+        import copy
+        from nas.run import setup
+
+        cfg = copy.deepcopy(self.cfg)
+        cfg["search"].update(
+            platforms=["Pi4"],
+            mel_bins=[64],
+            conv_types=["DW"],
+            blocks_per_stage=[1],
+            kernels=[[3, 3]],
+            widths_by_stage=[[16], [24], [32]],
+        )
+        cfg["application"].update(L_s=1.5, S_s=0.25)
+        cfg["environment"].update(
+            trials=1, run_name="dynamic-short", training_cache_dir=str(self.root / "shared-fit")
+        )
+        cfg["training"]["epochs"] = 1
+        with patch("nas.run.ROOT", self.root):
+            first = run(cfg)
+            ds = datasets(cfg)
+            for key in ("L_s", "S_s"):
+                changed = copy.deepcopy(cfg)
+                changed["application"][key] = 2.0
+                with self.assertRaisesRegex(ValueError, "new run_name"):
+                    setup(first, changed, ds)
+            cfg["environment"]["run_name"] = "dynamic-long"
+            cfg["application"]["S_s"] = 2.0
+            with patch.object(
+                tf.keras.Model, "fit", side_effect=AssertionError("shared cache miss")
+            ):
+                second = run(cfg)
+        for folder, stride, hit in [(first, 0.25, "0"), (second, 2.0, "1")]:
+            req = json.loads((folder / "trial_001_config.json").read_text())
+            self.assertEqual(
+                (req["audio_samples"], req["time_frames"], req["S_s"]), (24000, 151, stride)
+            )
+            self.assertEqual(req["input_shape"], [1, 151, 64, 1])
+            self.assertEqual(req["additional_pcm_bytes"], 16000)
+            self.assertEqual(
+                req["estimated_ram_bytes"],
+                sum(
+                    req[k]
+                    for k in [
+                        "additional_pcm_bytes",
+                        "activation_peak_bytes",
+                        "weights_estimate_bytes",
+                        "fixed_runtime_overhead_bytes",
+                    ]
+                ),
+            )
+            with (folder / "report.csv").open() as f:
+                (row,) = csv.DictReader(f)
+            self.assertEqual(row["training_cache_hit"], hit)
+            if folder == first:
+                previous = req
+                energy = float(row["energy_mj"])
+            else:
+                for key in (
+                    "architecture_id",
+                    "cache_fingerprint",
+                    "calibration_sha256",
+                    "input_shape",
+                ):
+                    self.assertEqual(req[key], previous[key])
+                self.assertGreater(float(row["energy_mj"]), energy)
+                self.assertEqual(
+                    (first / "trial_001_trained.tflite").read_bytes(),
+                    (folder / "trial_001_trained.tflite").read_bytes(),
+                )
 
     def test_hardware_calibration(self):
         from nas.run import check_input
@@ -434,7 +1107,10 @@ class Integration(unittest.TestCase):
             return real_fit(model, *args, **kwargs)
 
         folder = self.root / "communications/resume"
-        with patch("nas.run.ROOT", self.root), patch("nas.run.datasets", return_value=self.data):
+        with (
+            patch("nas.run.ROOT", self.root),
+            patch("nas.run.datasets", return_value=self.data),
+        ):
             with (
                 patch.object(tf.keras.Model, "fit", interrupted_fit),
                 self.assertRaises(KeyboardInterrupt),
@@ -448,7 +1124,10 @@ class Integration(unittest.TestCase):
                     raise KeyboardInterrupt()
                 return attempt(*args)
 
-            with patch("nas.run.attempt", stop_before_second), self.assertRaises(KeyboardInterrupt):
+            with (
+                patch("nas.run.attempt", stop_before_second),
+                self.assertRaises(KeyboardInterrupt),
+            ):
                 run(cfg)
             with (folder / "report.csv").open() as f:
                 (first,) = csv.DictReader(f)
@@ -523,7 +1202,10 @@ class Integration(unittest.TestCase):
         cfg["training"]["epochs"] = 1
         folder = self.root / "communications/publication"
         store = folder / "optuna_history.json"
-        with patch("nas.run.ROOT", self.root), patch("nas.run.datasets", return_value=self.data):
+        with (
+            patch("nas.run.ROOT", self.root),
+            patch("nas.run.datasets", return_value=self.data),
+        ):
             with (
                 patch("nas.run.export", side_effect=KeyboardInterrupt),
                 self.assertRaises(KeyboardInterrupt),
@@ -609,7 +1291,8 @@ class Integration(unittest.TestCase):
             self.assertEqual(pending["measurement_status"], "pending")
             journal = json.loads((folder / "optuna_history.json").read_text())
             self.assertGreater(
-                journal["trials"][0]["training_seconds_by_attempt"][pending["attempt_id"]], 0
+                journal["trials"][0]["training_seconds_by_attempt"][pending["attempt_id"]],
+                0,
             )
             run(cfg)
         with (folder / "report.csv").open() as f:
@@ -625,14 +1308,68 @@ class Integration(unittest.TestCase):
             self.assertTrue((folder / f"trial_{int(row['trial_num']):03}_dummy.tflite").is_file())
             self.assertTrue((folder / f"trial_{int(row['trial_num']):03}_config.json").is_file())
             self.assertEqual(row["trial_status"], "finalized")
-            self.assertEqual(row["objective_energy_mj"], row["penalty_energy_mj"])
+            self.assertEqual(row["objective_energy_mj"], "")
             self.assertEqual(row["measurement_failure_reason"], "timeout")
             self.assertEqual(row["energy_mj"], "")
             self.assertEqual(row["training_cache_hit"], "0")
             self.assertEqual(row["epochs"], "1")
             self.assertTrue(row["macro_f1"])
-            self.assertEqual(row["objective_f1"], "0.0")
+            self.assertEqual(row["objective_f1"], "")
             self.assertEqual(row["valid_candidate"], "0")
+
+        # Simulate a crash between durable FAIL and final CSV replacement.
+        journal = json.loads((folder / "optuna_history.json").read_text())
+        saved_report = (folder / "report.csv").read_bytes()
+        with (folder / "report.csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, COLUMNS)
+            writer.writeheader()
+            writer.writerows([rows[0], journal["trials"][1]["before_final"]])
+        studies = []
+        make_study = search.study
+
+        def capture(*args):
+            study = make_study(*args)
+            studies.append(study)
+            return study
+
+        with (
+            patch("nas.run.ROOT", self.root),
+            patch("nas.run.datasets", return_value=self.data),
+            patch("nas.search.study", capture),
+            patch("nas.run.attempt", side_effect=AssertionError("repeated finalized slot")),
+        ):
+            run(cfg)
+        self.assertEqual((folder / "report.csv").read_bytes(), saved_report)
+        for study in studies:
+            self.assertEqual(study.trials[0].state.name, "FAIL")
+            self.assertIsNone(study.trials[0].values)
+        from nas.analysis import analyze
+
+        output = self.root / "timeout-analysis"
+        analyze([folder], output)
+        with (output / "pareto.csv").open() as f:
+            self.assertEqual(list(csv.DictReader(f)), [])
+        with (output / "progress.csv").open() as f:
+            last = list(csv.DictReader(f))[-1]
+        self.assertEqual(float(last["hypervolume"]), 0)
+        self.assertEqual(
+            (last["finalized_requests_issued"], last["known_requests_issued"]),
+            ("2", "3"),
+        )
+        self.assertEqual(
+            (
+                last["finalized_slots"],
+                last["optuna_failed"],
+                last["hardware_completed"],
+                last["hardware_errors"],
+            ),
+            ("2", "2", "0", "2"),
+        )
+        self.assertAlmostEqual(
+            float(last["training_seconds"]),
+            sum(float(r["training_time_s"]) for r in rows)
+            + journal["trials"][0]["known_restarted_training_s"],
+        )
 
     def test_portable_archive_without_raw_audio(self):
         import copy
@@ -656,7 +1393,8 @@ class Integration(unittest.TestCase):
                 self.assertEqual(cache["fingerprint"], copied["fingerprint"])
                 np.testing.assert_array_equal(cache["calibration"], copied["calibration"])
                 with patch(
-                    "nas.data.shutil.copyfile", side_effect=AssertionError("redundant transfer")
+                    "nas.data.shutil.copyfile",
+                    side_effect=AssertionError("redundant transfer"),
                 ):
                     self.assertEqual(datasets(cfg)[64]["folder"], copied["folder"])
 
@@ -674,7 +1412,8 @@ class Integration(unittest.TestCase):
             first = datasets(cfg)[64]
             self.assertEqual(first["fingerprint"], self.data[64]["fingerprint"])
             with patch(
-                "nas.data.shutil.copytree", side_effect=AssertionError("redundant session copy")
+                "nas.data.shutil.copytree",
+                side_effect=AssertionError("redundant session copy"),
             ):
                 second = datasets(cfg)[64]
                 self.assertEqual(first["fingerprint"], second["fingerprint"])
@@ -701,7 +1440,7 @@ class Integration(unittest.TestCase):
         self.assertEqual((row["measurement_status"], row["training_status"]), ("valid", "error"))
         self.assertEqual(row["valid_candidate"], "0")
         self.assertEqual(row["test_accuracy"], "")
-        self.assertEqual(row["objective_energy_mj"], row["penalty_energy_mj"])
+        self.assertEqual(row["objective_energy_mj"], "")
         self.assertNotEqual(row["energy_mj"], row["objective_energy_mj"])
 
     def test_dummy_export_failure(self):
@@ -720,7 +1459,7 @@ class Integration(unittest.TestCase):
             (row,) = csv.DictReader(f)
         self.assertGreater(int(row["estimated_ram_bytes"]), 0)
         self.assertEqual(row["measurement_failure_reason"], "dummy_export_error")
-        self.assertEqual(row["objective_energy_mj"], row["penalty_energy_mj"])
+        self.assertEqual(row["objective_energy_mj"], "")
         self.assertFalse((folder / "trial_001_dummy.tflite").exists())
 
     def test_hil_fit_overrides_high_estimate_without_peak_header(self):
@@ -737,6 +1476,11 @@ class Integration(unittest.TestCase):
         def worker_and_train(*args, **kwargs):
             initial = args[4]
             self.assertGreater(float(initial["violation_ratio"]), 1)
+            request = json.loads((folder / "trial_001_config.json").read_text())
+            self.assertEqual(
+                request["estimated_ram_bytes"],
+                request["activation_peak_bytes"] + request["weights_estimate_bytes"] + 84580,
+            )
             report = Report(folder, initial["run_id"])
             columns = [k for k in COLUMNS if k != "peak_ram_bytes"]
             with report.path.open("w", newline="") as f:
@@ -757,7 +1501,10 @@ class Integration(unittest.TestCase):
             )
             return train(*args, **kwargs)
 
-        with patch("nas.run.ROOT", self.root), patch("nas.run.datasets", return_value=self.data):
+        with (
+            patch("nas.run.ROOT", self.root),
+            patch("nas.run.datasets", return_value=self.data),
+        ):
             with patch("nas.run.train", worker_and_train):
                 run(cfg)
             saved = (folder / "report.csv").read_bytes()
@@ -810,7 +1557,8 @@ class Integration(unittest.TestCase):
         with (folder / "report.csv").open() as f:
             (row,) = csv.DictReader(f)
         self.assertEqual(
-            (row["epochs"], row["skipped"], row["training_status"]), ("1", "1", "canceled")
+            (row["epochs"], row["skipped"], row["training_status"]),
+            ("1", "1", "canceled"),
         )
         self.assertEqual(row["test_accuracy"], "")
         from nas.protocol import penalty_values

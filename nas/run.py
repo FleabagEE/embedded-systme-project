@@ -1,6 +1,5 @@
 """Single sequential host lifecycle for proxy and shared-file HIL."""
 
-import copy
 import hashlib
 import json
 import platform
@@ -14,13 +13,15 @@ from pathlib import Path
 import yaml
 
 from . import search
-from .config import ROOT, board_value, digest, migrate_environment, versions
+from .audio import SAMPLE_RATE, window_samples
+from .config import ROOT, board_value, canonical_experiment, digest, migrate_environment, versions
 from .data import CLASS_NAMES, datasets, representative, sha
 from .model import activation_peak, build, export, macs
 from .protocol import (
     COLUMNS,
     LEGACY_POLICY,
     OBJECTIVE_POLICY,
+    energy_reference,
     penalty_values,
     ram_fit,
     constraint_failure,
@@ -28,7 +29,7 @@ from .protocol import (
     Report,
     StaleSnapshot,
     atomic,
-    feasible,
+    objective_fields,
     fields,
     lock,
     proxy,
@@ -74,7 +75,7 @@ def proposal_params(req, study_id):
 
 
 def semantic(cfg):
-    result = copy.deepcopy(cfg)
+    result = canonical_experiment(cfg)
     result["environment"] = migrate_environment(result["environment"])
     for k in (
         "host",
@@ -83,6 +84,7 @@ def semantic(cfg):
         "dataset_drive_path",
         "output_root",
         "feature_cache_dir",
+        "training_cache_dir",
         "local_cache_dir",
         "raw_archive",
     ):
@@ -131,12 +133,13 @@ def setup(folder, cfg, data):
     saved = dict(
         run_id=run_id,
         settings=cfg,
+        resolved_energy_reference_mj=energy_reference(cfg),
         objective_policy=OBJECTIVE_POLICY,
         versions=actual,
         cache_fingerprints=fingerprints,
         assumptions=[
             "Platform powers and reference RAM are user assumptions.",
-            "Estimated RAM = live INT8 activations + optional TFLite file size + fixed overhead.",
+            "Estimated RAM = live INT8 activations + optional TFLite file size + one-second baseline overhead + extra PCM16 bytes for longer windows.",
             "Zero fixed overhead is uncalibrated. Backend scratch and allocation can differ.",
         ],
         resume_rng="New seeded sampler stream on resume. Completed evidence and pending proposal are replayed.",
@@ -246,6 +249,12 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
     ds = data[mel]
     spec = ds["manifest"]["frontend"]
     shape = ds["train"][0].shape[1:]
+    samples = window_samples(spec["L_s"])
+    if spec["L_s"] != app["L_s"] or shape != (spec["frames"], mel, 1):
+        raise ValueError("Feature-cache window or shape disagrees with the study specification")
+    # The one-second overhead includes frontend storage. Budget only additional
+    # PCM16 ring capacity; the INT8 log-mel input is already in the tensor graph.
+    pcm_growth = 2 * max(0, samples - SAMPLE_RATE)
     arch_id = digest([stages, spec])
     base = f"trial_{number:03}"
     request = dict(
@@ -258,6 +267,10 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
         mel_bins=mel,
         architecture=stages,
         architecture_id=arch_id,
+        audio_samples=samples,
+        time_frames=spec["frames"],
+        logmel_int8_input_bytes=spec["frames"] * mel,
+        additional_pcm_bytes=pcm_growth,
         input_layout="NHWC",
         input_dtype="int8",
         input_shape=[1, *shape],
@@ -294,7 +307,7 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
         peak = activation_peak(runner)
         weights = len(content) if board_value(app["weights_in_ram"], board, mel) else 0
         overhead = board_value(app["fixed_runtime_overhead_bytes"], board, mel)
-        ram = peak + weights + overhead
+        ram = peak + weights + overhead + pcm_growth
         request.update(
             dummy_sha256=hashlib.sha256(content).hexdigest(),
             estimated_ram_bytes=ram,
@@ -324,7 +337,7 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
                 return sum(int(t.shape[1:].num_elements()) for t in [*tensors, layer.output])
 
             ram = max(tensor_bytes(layer) for layer in model.layers)
-            ram += board_value(app["fixed_runtime_overhead_bytes"], board, mel)
+            ram += board_value(app["fixed_runtime_overhead_bytes"], board, mel) + pcm_growth
             request.update(
                 estimated_ram_bytes=ram, ram_estimator="preconversion_adjacent_int8_shapes"
             )
@@ -361,8 +374,21 @@ def publish_request(cfg, data, folder, report, entry, old, number, study_id, per
             raise Conflict("Restart architecture changed")
         previous = entry.setdefault("restarted_attempts", {})
         durations = entry.get("training_seconds_by_attempt", {})
+        try:
+            prior_request = json.loads((folder / f"{base}_config.json").read_text())
+        except (FileNotFoundError, UnicodeError, json.JSONDecodeError):
+            prior_request = None
+        published = (
+            bool(old["model_hash"])
+            and isinstance(prior_request, dict)
+            and prior_request.get("attempt_id") == old["attempt_id"]
+            and prior_request.get("dummy_sha256") == old["model_hash"]
+            and prior_request.get("run_id") == old["run_id"]
+        )
         previous[old["attempt_id"]] = {
-            "recorded_training_s": durations.get(old["attempt_id"], old["training_time_s"] or None)
+            "request_publication_verified": published
+            or previous.get(old["attempt_id"], {}).get("request_publication_verified", False),
+            "recorded_training_s": durations.get(old["attempt_id"], old["training_time_s"] or None),
         }
         entry["known_restarted_training_s"] = sum(
             float(r["recorded_training_s"] or 0) for r in previous.values()
@@ -488,7 +514,7 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist, re
             cfg,
             initial,
             trained_path,
-            folder / "training_cache",
+            Path(env.get("training_cache_dir") or folder / "training_cache"),
             observe,
             settle,
             record_training,
@@ -509,23 +535,13 @@ def attempt(cfg, data, folder, report, entry, old, number, study_id, persist, re
             ),
         )
     measured = settle(ended)
-    valid = feasible(measured, cfg) and stats["training_status"] == "completed"
-    ratio, penalty = penalty_values(measured, cfg)
     final = {
         **measured,
-        **fields(
-            dict(
-                **stats,
-                violation_ratio=ratio,
-                penalty_energy_mj=penalty,
-                trial_status="finalized",
-                valid_candidate=int(valid),
-                objective_f1=stats["macro_f1"] if valid else 0.0,
-                objective_energy_mj=measured["energy_mj"] if valid else penalty,
-                total_trial_time_s=time.monotonic() - started,
-            )
-        ),
+        **fields(stats),
+        "trial_status": "finalized",
+        "total_trial_time_s": str(time.monotonic() - started),
     }
+    final.update(objective_fields(final, cfg))
     return measured, final
 
 
@@ -600,7 +616,7 @@ def execute_study(cfg, folder, report, data, started, resuming):
         done + 1 if done < len(order) else "complete",
     )
     if done:
-        cumulative(report.prefix, cfg, previous_seconds, started)
+        cumulative(report.prefix, cfg, previous_seconds, started, entries)
 
     def persist():
         try:
@@ -652,16 +668,15 @@ def execute_study(cfg, folder, report, data, started, resuming):
         measured, final = attempt(
             cfg, data, folder, report, entry, old, i, name, persist, recovering
         )
-        trial.set_user_attr("constraint_violation", 1 - int(final["valid_candidate"]))
-        trial.set_user_attr("trial_num", i)
-        study.tell(trial, [float(final["objective_f1"]), float(final["objective_energy_mj"])])
+        search.tell(study, trial, final)
         entry.update(final=final, before_final=measured)
         persist()
         report.change(i, measured, final)
         report.prefix.append(final)
         logger.info(
-            "%s %s",
+            "%s Optuna=%s %s",
             trial_label(i, len(order)),
+            "COMPLETE" if final["objective_f1"] else "FAIL",
             display(
                 final,
                 "trial_status measurement_status platform valid_candidate skipped training_status training_cache_hit epochs training_time_s "
@@ -669,7 +684,7 @@ def execute_study(cfg, folder, report, data, started, resuming):
                 "energy_mj objective_f1 objective_energy_mj training_failure_reason",
             ),
         )
-        cumulative(report.prefix, cfg, previous_seconds, started)
+        cumulative(report.prefix, cfg, previous_seconds, started, entries)
     from .analysis import pareto
 
     points = [

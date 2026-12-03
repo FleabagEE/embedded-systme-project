@@ -1,6 +1,6 @@
 # Copyright (c) 2026 UCLA Networked & Embedded Systems Laboratory
 # SPDX-License-Identifier: BSD-3-Clause
-"""CREST fixed-fold crops and per-bin train normalization, adapted to one second."""
+"""CREST fixed-fold crops and per-bin train normalization, with configurable crop length."""
 
 import csv
 import hashlib
@@ -15,6 +15,7 @@ import librosa
 import numpy as np
 import soundfile as sf
 
+from .audio import FFT_SIZE, HOP, SAMPLE_RATE, frame_count, window_samples
 from .progress import event
 from .config import ROOT, digest
 
@@ -39,19 +40,20 @@ def sha(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def frontend(mel):
-    return dict(
+def frontend(mel, L_s=1):
+    samples = window_samples(L_s)
+    spec = dict(
         schema=1,
-        L_s=1,
+        L_s=1 if samples == SAMPLE_RATE else samples / SAMPLE_RATE,
         mel_bins=mel,
-        sample_rate_hz=16000,
+        sample_rate_hz=SAMPLE_RATE,
         window="hann",
         win_length=400,
-        hop_length=160,
-        n_fft=512,
+        hop_length=HOP,
+        n_fft=FFT_SIZE,
         center=True,
         pad_mode="constant",
-        frames=1 + 16000 // 160,
+        frames=frame_count(samples),
         power=2,
         log="natural",
         log_floor=1e-6,
@@ -70,6 +72,10 @@ def frontend(mel):
         short_clip_pad="symmetric zeros",
         class_order=list(CLASS_NAMES),
     )
+    # Preserve the canonical v1 one-second frontend and all existing fingerprints.
+    if samples != SAMPLE_RATE:
+        spec["audio_samples"] = samples
+    return spec
 
 
 def dataset_root(path):
@@ -102,28 +108,30 @@ def inventory(root):
     return sorted(records)
 
 
-def crops(path, clip_id, train):
+def crops(path, clip_id, train, samples=SAMPLE_RATE):
     audio, sr = sf.read(path, dtype="float32", always_2d=True)
-    wave = librosa.resample(audio.mean(axis=1), orig_sr=sr, target_sr=16000, res_type="soxr_hq")
-    room = max(0, len(wave) - 16000)
+    wave = librosa.resample(
+        audio.mean(axis=1), orig_sr=sr, target_sr=SAMPLE_RATE, res_type="soxr_hq"
+    )
+    room = max(0, len(wave) - samples)
     if train:
         clip_hash = int.from_bytes(hashlib.sha256(clip_id.encode()).digest()[:8], "little")
         rng = np.random.default_rng((1337 + clip_hash) % (2**63 - 1))
         starts = rng.integers(0, room + 1, size=3)
     else:
         starts = [room // 2]
-    missing = max(0, 16000 - len(wave))
+    missing = max(0, samples - len(wave))
     wave = np.pad(wave, (missing // 2, missing - missing // 2))
     for start in starts:
-        yield wave[start : start + 16000]
+        yield wave[start : start + samples]
 
 
 def extract(wave, mel):
     power = librosa.feature.melspectrogram(
         y=wave,
-        sr=16000,
-        n_fft=512,
-        hop_length=160,
+        sr=SAMPLE_RATE,
+        n_fft=FFT_SIZE,
+        hop_length=HOP,
         win_length=400,
         window="hann",
         n_mels=mel,
@@ -149,6 +157,7 @@ def members(records, split):
 
 def build(folder, root, records, spec, source_hash):
     mel, frames = spec["mel_bins"], spec["frames"]
+    samples = window_samples(spec["L_s"])
     arrays = {}
     for split in FOLDS:
         rows = members(records, split)
@@ -158,8 +167,15 @@ def build(folder, root, records, spec, source_hash):
         i = 0
         for name, fold, _, _ in records:
             if fold in FOLDS[split]:
-                for wave in crops(root / "audio" / f"fold{fold}" / name, name, split == "train"):
-                    x[i, :, :, 0] = extract(wave, mel)
+                for wave in crops(
+                    root / "audio" / f"fold{fold}" / name, name, split == "train", samples
+                ):
+                    feature = extract(wave, mel)
+                    if feature.shape != (frames, mel):
+                        raise ValueError(
+                            f"Extracted {feature.shape}; expected {(frames, mel)} for {samples} samples"
+                        )
+                    x[i, :, :, 0] = feature
                     i += 1
                     if i % 1000 == 0 or i == len(rows):
                         event(f"{split}: {i}/{len(rows)} feature rows")
@@ -189,6 +205,7 @@ def build(folder, root, records, spec, source_hash):
     (folder / "inventory.json").write_text(json.dumps(records))
     manifest = dict(
         frontend=spec,
+        audio_samples=samples,
         dataset_sha256=source_hash,
         mean=mean.tolist(),
         std=std.tolist(),
@@ -215,6 +232,9 @@ def load(folder, spec, source_hash, records):
     manifest = json.loads((folder / "manifest.json").read_text())
     if manifest["frontend"] != spec or manifest["dataset_sha256"] != source_hash:
         raise ValueError("Cache provenance mismatch")
+    samples = window_samples(spec["L_s"])
+    if manifest.get("audio_samples", samples) != samples or spec["frames"] != frame_count(samples):
+        raise ValueError("Cache audio sample/frame count disagrees with frontend")
     for key in ("mean", "std"):
         v = np.asarray(manifest[key])
         if (
@@ -290,12 +310,19 @@ def read_cache(folder, spec, expected_source=None):
     return data
 
 
+def cache_prefix(spec):
+    samples = window_samples(spec["L_s"])
+    tag = "1s" if samples == SAMPLE_RATE else f"{samples}samples"
+    return f"v1_{tag}_{spec['mel_bins']}_"
+
+
 def package_cache(folder, output):
     folder, output = Path(folder).resolve(), Path(output).resolve()
     manifest = json.loads((folder / "manifest.json").read_text())
-    read_cache(folder, frontend(manifest["frontend"]["mel_bins"]))
+    spec = frontend(manifest["frontend"]["mel_bins"], manifest["frontend"]["L_s"])
+    read_cache(folder, spec)
     output.mkdir(parents=True, exist_ok=True)
-    name = f"v1_1s_{manifest['frontend']['mel_bins']}_{manifest['cache_fingerprint']}.zip"
+    name = f"{cache_prefix(spec)}{manifest['cache_fingerprint']}.zip"
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         path = Path(tmp) / name
         with ZipFile(path, "w", ZIP_DEFLATED, compresslevel=1) as archive:
@@ -369,8 +396,8 @@ def datasets(cfg):
     result = {}
     with tempfile.TemporaryDirectory(dir=local) as scratch:
         for mel in cfg["search"]["mel_bins"]:
-            spec = frontend(mel)
-            prefix = f"v1_1s_{mel}_"
+            spec = frontend(mel, cfg["application"]["L_s"])
+            prefix = cache_prefix(spec)
             candidates = sorted(
                 store.glob(prefix + (digest([spec, identity]) if identity else "") + "*")
             )

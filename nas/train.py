@@ -133,7 +133,10 @@ def train(
                     status.update(skipped=1, training_status="canceled")
 
         early = tf.keras.callbacks.EarlyStopping(
-            monitor=t["monitor"], patience=t["patience"], restore_best_weights=True
+            monitor=t["monitor"],
+            mode="min" if t["monitor"] == "val_loss" else "max",
+            patience=t["patience"],
+            restore_best_weights=True,
         )
         train_ds, val_ds = batch("train"), batch("val")
         started = time.monotonic()
@@ -189,7 +192,7 @@ def train(
                         )
                     ),
                 )
-            cache_dir.mkdir(exist_ok=True)
+            cache_dir.mkdir(parents=True, exist_ok=True)
             atomic(path, buf.getvalue())
         return dict(status, **values), ended
     except Conflict:

@@ -58,6 +58,8 @@ def macs(model):
 
 def export(model, samples):
     # Keep the training graph flexible; export the same weights at fixed batch one.
+    if tuple(model.input_shape[1:]) != tuple(samples.shape[1:]):
+        raise ValueError("Calibration input shape differs from the training model")
     fixed = tf.keras.models.clone_model(
         model, input_tensors=L.Input(batch_shape=(1, *samples.shape[1:]))
     )

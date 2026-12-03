@@ -2,7 +2,7 @@
 
 import optuna
 from optuna.distributions import CategoricalDistribution
-from optuna.trial import create_trial
+from optuna.trial import TrialState, create_trial
 
 
 def schedule(cfg):
@@ -60,14 +60,37 @@ def study(cfg, name, completed_count):
     )
 
 
+def observation(row):
+    attrs = {"trial_num": int(row["trial_num"])}
+    if row["objective_f1"] == "":
+        return TrialState.FAIL, None, attrs
+    attrs["constraint_violation"] = 1 - int(row["valid_candidate"])
+    return (
+        TrialState.COMPLETE,
+        [float(row["objective_f1"]), float(row["objective_energy_mj"])],
+        attrs,
+    )
+
+
+def tell(study, trial, row):
+    state, values, attrs = observation(row)
+    for key, value in attrs.items():
+        trial.set_user_attr(key, value)
+    if state == TrialState.FAIL:
+        study.tell(trial, state=state)
+    else:
+        study.tell(trial, values=values, state=state)
+
+
 def replay(study, options, params, row):
-    violation = 1 - int(row["valid_candidate"])
+    state, values, attrs = observation(row)
     study.add_trial(
         create_trial(
+            state=state,
+            values=values,
             params=params,
             distributions={k: CategoricalDistribution(v) for k, v in options.items()},
-            values=[float(row["objective_f1"]), float(row["objective_energy_mj"])],
-            user_attrs={"constraint_violation": violation, "trial_num": int(row["trial_num"])},
-            system_attrs={"constraints": [violation]},
+            user_attrs=attrs,
+            system_attrs={"constraints": [attrs["constraint_violation"]]} if values else {},
         )
     )

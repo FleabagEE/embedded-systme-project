@@ -1,6 +1,15 @@
 # HIL worker interface for audio NAS
 
-The NAS process owns the study. The measurement worker is the program on the hardware teammate’s computer that dispatches a dummy INT8 model to the requested board and returns one result per attempt. Run the worker only for studies with `settings.environment.measurement: HIL` in `config.txt`. In proxy studies NAS supplies its own results. This document describes the production interface under objective policy v2. The final section identifies possible extensions.
+## Window and cadence contract
+
+For each attempt, check `audio_samples = 16000 * L_s`, `time_frames = 1 + floor(audio_samples/160)` (centered FFT 512), and interpreter input `[1, time_frames, mel_bins, 1]`. Legacy one-second requests can derive the sample count from `frontend.L_s` and the frame count from `frontend.frames`. Apply that cache's per-bin mean, standard deviation and epsilon before quantizing with this model's scale and zero point.
+
+Acquire L seconds for the first prediction and release every S seconds thereafter. For S<L retain the overlapping samples in a rolling buffer; for S>L skip the gap between windows. Measure frontend and inference computation for the full requested input, excluding initial audio acquisition wait. Compare their summed milliseconds with `1000*S_s`. Integrate energy over the agreed release period, including listening/idle time, and identify measured versus estimated energy. Over-deadline work cannot sustain that cadence. Check the actual allocation, including live PCM, FFT/log-mel buffers and arena; the host estimate assumes only extra PCM16 capacity beyond one second plus the actual graph and baseline overhead.
+
+Verify supported input lengths, mel sizes, buffering and timing with the selected worker before a HIL campaign. This protocol has no machine-readable capability handshake. If the requested frontend or cadence is unsupported, return terminal `error` with reason `unsupported_frontend_configuration`; leave RAM_pass empty unless allocation was independently verified. Never substitute a one-second frontend or classify an unsupported configuration as a RAM overflow.
+
+
+The NAS process owns the study. The measurement worker is the program on the hardware teammate’s computer that dispatches a dummy INT8 model to the requested board and returns one result per attempt. Run the worker only for studies with `settings.environment.measurement: HIL` in `config.txt`. In proxy studies NAS supplies its own results. This document describes the production interface under objective policy v3. The final section identifies possible extensions.
 
 ## Receive and commit one request
 
@@ -85,9 +94,9 @@ For every case below, preserve known scoped metrics in their own cells, write wo
 
 NAS starts training concurrently. It checks the CSV before training and at epoch boundaries. With `skip_training=true`, an observed failed feasibility check skips training before epoch 1 or stops it at the next boundary. With `skip_training=false`, training can complete and produce real validation/test metrics despite the failed measurement. Normal early stopping and the training cache also apply. Once training has ended, NAS waits for any still-pending measurement up to `measurement_timeout_s` (default 120 seconds). A timeout does not undo completed epochs.
 
-Only a feasible result **and** completed training/INT8 evaluation yields `valid_candidate=1`. NAS maximizes validation macro-F1 and minimizes the reported window energy. Every other outcome, including infrastructure errors, host timeout and training errors, receives objective F1 of 0 and the configured penalty energy. The host sets the final penalty after receiving the terminal row. Let `r = estimated_ram_bytes / (1024 * ram_platform_kib[platform])`. The estimate sums live INT8 activation bytes, configured fixed overhead and, when weights reside in RAM, the exported model size as the backend’s weight-size estimate. While pending, the host uses the estimate for a provisional fit and the proxy uses it for its RAM decision. HIL requests still go to the board even when the estimate exceeds the reference. A terminal RAM pass overrides that estimate for the RAM decision. Latency, energy, measurement status and training completion remain independent requirements.
+Only a feasible result **and** completed training/INT8 evaluation yields `valid_candidate=1`. NAS maximizes validation macro-F1 and minimizes the reported window energy. Measurement errors and malformed or insufficient telemetry finalize the slot as Optuna FAIL with blank objectives and no constraint observation. A training or evaluation failure also yields FAIL unless an independent hardware constraint is confirmed. A proven hardware violation yields constrained COMPLETE even if training was skipped or failed. The host sets the final penalty after receiving the terminal row. Let `r = estimated_ram_bytes / (1024 * ram_platform_kib[platform])`. The estimate sums live INT8 activation bytes, configured fixed overhead and, when weights reside in RAM, the exported model size as the backend’s weight-size estimate. While pending, the host uses the estimate for a provisional fit and the proxy uses it for its RAM decision. HIL requests still go to the board even when the estimate exceeds the reference. A terminal RAM pass overrides that estimate for the RAM decision. Latency, energy, measurement status and training completion remain independent requirements.
 
-For explicit RAM failure the host sets `violation_ratio = max(1.01, r)`, objective F1 to zero and objective energy to `2 * P_global_max * S_s * violation_ratio`. The floor is a scoring convention. For the RAM-overflow example below, the worker snapshot still shows the provisional ratio 0.4921875. NAS finalization writes ratio 1.01 and energy 15150 mJ (7500 mW, 1 s). Other failures retain the generic penalty `P_global_max * S_s * (2 + r)`. An empty RAM flag on timeout leaves RAM unconfirmed. The host uses the largest **configured** platform power throughout the experiment; mW × s gives mJ. Raw metrics stay separate from objectives and only valid candidates enter the feasible Pareto front.
+For explicit RAM failure the host sets `violation_ratio = max(1.01, r)`, objective F1 to zero and objective energy to `2 * E_ref * violation_ratio`. The floor is a scoring convention. For the RAM-overflow example below, the worker snapshot still shows the provisional ratio 0.9493511. NAS finalization writes ratio 1.01 and energy 15150 mJ (7500 mW, 1 s). Other confirmed constraint violations retain the generic penalty `E_ref * (2 + r)`. An empty RAM flag on timeout leaves RAM unconfirmed. The host uses the explicit energy reference in mJ or derives E_ref from the largest selected platform power times stride; mW × s gives mJ. Raw metrics stay separate from objectives and only valid candidates enter the feasible Pareto front.
 
 ## Complete CSV examples
 
@@ -97,49 +106,49 @@ Each block is a separate **one-row alternative** for the same pending request fr
 
 ```csv
 run_id,study_id,trial_num,attempt_id,platform,architecture_id,L_s,S_s,mel_bins,MACs,params,model_hash,estimated_ram_bytes,violation_ratio,penalty_energy_mj,trial_status,measurement_status,RAM_pass,peak_ram_bytes,flash_bytes,logmel_latency_ms,inference_latency_ms,latency_ms,energy_mj,energy_source,measurement_time_s,measurement_failure_reason,valid_candidate,skipped,training_status,training_cache_hit,val_accuracy_fp32,val_accuracy,macro_f1,test_accuracy,test_macro_f1,epochs,training_time_s,total_trial_time_s,objective_f1,objective_energy_mj,training_failure_reason,restart_count
-deef3621-f8ea-49f5-8dec-8834ea2fbf06,RP2040,1,231b60a3-5283-4aa2-bf4b-2469a979166f,RP2040,c1f819c0e5e1366b1abe6e53cc6aa04f5daa60d30fafebb2134fd44500e45af5,1.0,1.0,64,1400320,2319,7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a,129024,0.4921875,18691.40625,active,valid,1,,350000,55,145,200,60,estimated,8.2,,,,,,,,,,,,,,,,,0
+deef3621-f8ea-49f5-8dec-8834ea2fbf06,RP2040,1,231b60a3-5283-4aa2-bf4b-2469a979166f,RP2040,c1f819c0e5e1366b1abe6e53cc6aa04f5daa60d30fafebb2134fd44500e45af5,1.0,1.0,64,1400320,2319,7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a,213604,0.9493511111111111,22120.13333333333,active,valid,1,,350000,55,145,200,60,estimated,8.2,,,,,,,,,,,,,,,,,0
 ```
 
 ### RAM overflow
 
 ```csv
 run_id,study_id,trial_num,attempt_id,platform,architecture_id,L_s,S_s,mel_bins,MACs,params,model_hash,estimated_ram_bytes,violation_ratio,penalty_energy_mj,trial_status,measurement_status,RAM_pass,peak_ram_bytes,flash_bytes,logmel_latency_ms,inference_latency_ms,latency_ms,energy_mj,energy_source,measurement_time_s,measurement_failure_reason,valid_candidate,skipped,training_status,training_cache_hit,val_accuracy_fp32,val_accuracy,macro_f1,test_accuracy,test_macro_f1,epochs,training_time_s,total_trial_time_s,objective_f1,objective_energy_mj,training_failure_reason,restart_count
-deef3621-f8ea-49f5-8dec-8834ea2fbf06,RP2040,1,231b60a3-5283-4aa2-bf4b-2469a979166f,RP2040,c1f819c0e5e1366b1abe6e53cc6aa04f5daa60d30fafebb2134fd44500e45af5,1.0,1.0,64,1400320,2319,7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a,129024,0.4921875,18691.40625,active,infeasible,0,,350000,,,,,,3.1,ram_limit,,,,,,,,,,,,,,,,0
+deef3621-f8ea-49f5-8dec-8834ea2fbf06,RP2040,1,231b60a3-5283-4aa2-bf4b-2469a979166f,RP2040,c1f819c0e5e1366b1abe6e53cc6aa04f5daa60d30fafebb2134fd44500e45af5,1.0,1.0,64,1400320,2319,7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a,213604,0.9493511111111111,22120.13333333333,active,infeasible,0,,350000,,,,,,3.1,ram_limit,,,,,,,,,,,,,,,,0
 ```
 
 ### Flash overflow
 
 ```csv
 run_id,study_id,trial_num,attempt_id,platform,architecture_id,L_s,S_s,mel_bins,MACs,params,model_hash,estimated_ram_bytes,violation_ratio,penalty_energy_mj,trial_status,measurement_status,RAM_pass,peak_ram_bytes,flash_bytes,logmel_latency_ms,inference_latency_ms,latency_ms,energy_mj,energy_source,measurement_time_s,measurement_failure_reason,valid_candidate,skipped,training_status,training_cache_hit,val_accuracy_fp32,val_accuracy,macro_f1,test_accuracy,test_macro_f1,epochs,training_time_s,total_trial_time_s,objective_f1,objective_energy_mj,training_failure_reason,restart_count
-deef3621-f8ea-49f5-8dec-8834ea2fbf06,RP2040,1,231b60a3-5283-4aa2-bf4b-2469a979166f,RP2040,c1f819c0e5e1366b1abe6e53cc6aa04f5daa60d30fafebb2134fd44500e45af5,1.0,1.0,64,1400320,2319,7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a,129024,0.4921875,18691.40625,active,infeasible,,,18000000,,,,,,2.4,flash_limit,,,,,,,,,,,,,,,,0
+deef3621-f8ea-49f5-8dec-8834ea2fbf06,RP2040,1,231b60a3-5283-4aa2-bf4b-2469a979166f,RP2040,c1f819c0e5e1366b1abe6e53cc6aa04f5daa60d30fafebb2134fd44500e45af5,1.0,1.0,64,1400320,2319,7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a,213604,0.9493511111111111,22120.13333333333,active,infeasible,,,18000000,,,,,,2.4,flash_limit,,,,,,,,,,,,,,,,0
 ```
 
 ### Compilation failure
 
 ```csv
 run_id,study_id,trial_num,attempt_id,platform,architecture_id,L_s,S_s,mel_bins,MACs,params,model_hash,estimated_ram_bytes,violation_ratio,penalty_energy_mj,trial_status,measurement_status,RAM_pass,peak_ram_bytes,flash_bytes,logmel_latency_ms,inference_latency_ms,latency_ms,energy_mj,energy_source,measurement_time_s,measurement_failure_reason,valid_candidate,skipped,training_status,training_cache_hit,val_accuracy_fp32,val_accuracy,macro_f1,test_accuracy,test_macro_f1,epochs,training_time_s,total_trial_time_s,objective_f1,objective_energy_mj,training_failure_reason,restart_count
-deef3621-f8ea-49f5-8dec-8834ea2fbf06,RP2040,1,231b60a3-5283-4aa2-bf4b-2469a979166f,RP2040,c1f819c0e5e1366b1abe6e53cc6aa04f5daa60d30fafebb2134fd44500e45af5,1.0,1.0,64,1400320,2319,7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a,129024,0.4921875,18691.40625,active,error,,,,,,,,,1.2,compile_error,,,,,,,,,,,,,,,,0
+deef3621-f8ea-49f5-8dec-8834ea2fbf06,RP2040,1,231b60a3-5283-4aa2-bf4b-2469a979166f,RP2040,c1f819c0e5e1366b1abe6e53cc6aa04f5daa60d30fafebb2134fd44500e45af5,1.0,1.0,64,1400320,2319,7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a,213604,0.9493511111111111,22120.13333333333,active,error,,,,,,,,,1.2,compile_error,,,,,,,,,,,,,,,,0
 ```
 
 ### NAS measurement timeout
 
 ```csv
 run_id,study_id,trial_num,attempt_id,platform,architecture_id,L_s,S_s,mel_bins,MACs,params,model_hash,estimated_ram_bytes,violation_ratio,penalty_energy_mj,trial_status,measurement_status,RAM_pass,peak_ram_bytes,flash_bytes,logmel_latency_ms,inference_latency_ms,latency_ms,energy_mj,energy_source,measurement_time_s,measurement_failure_reason,valid_candidate,skipped,training_status,training_cache_hit,val_accuracy_fp32,val_accuracy,macro_f1,test_accuracy,test_macro_f1,epochs,training_time_s,total_trial_time_s,objective_f1,objective_energy_mj,training_failure_reason,restart_count
-deef3621-f8ea-49f5-8dec-8834ea2fbf06,RP2040,1,231b60a3-5283-4aa2-bf4b-2469a979166f,RP2040,c1f819c0e5e1366b1abe6e53cc6aa04f5daa60d30fafebb2134fd44500e45af5,1.0,1.0,64,1400320,2319,7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a,129024,0.4921875,18691.40625,active,error,,,,,,,,,,timeout,,,,,,,,,,,,,,,,0
+deef3621-f8ea-49f5-8dec-8834ea2fbf06,RP2040,1,231b60a3-5283-4aa2-bf4b-2469a979166f,RP2040,c1f819c0e5e1366b1abe6e53cc6aa04f5daa60d30fafebb2134fd44500e45af5,1.0,1.0,64,1400320,2319,7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a,213604,0.9493511111111111,22120.13333333333,active,error,,,,,,,,,,timeout,,,,,,,,,,,,,,,,0
 ```
 
 ### Partial measurement, energy unavailable
 
 ```csv
 run_id,study_id,trial_num,attempt_id,platform,architecture_id,L_s,S_s,mel_bins,MACs,params,model_hash,estimated_ram_bytes,violation_ratio,penalty_energy_mj,trial_status,measurement_status,RAM_pass,peak_ram_bytes,flash_bytes,logmel_latency_ms,inference_latency_ms,latency_ms,energy_mj,energy_source,measurement_time_s,measurement_failure_reason,valid_candidate,skipped,training_status,training_cache_hit,val_accuracy_fp32,val_accuracy,macro_f1,test_accuracy,test_macro_f1,epochs,training_time_s,total_trial_time_s,objective_f1,objective_energy_mj,training_failure_reason,restart_count
-deef3621-f8ea-49f5-8dec-8834ea2fbf06,RP2040,1,231b60a3-5283-4aa2-bf4b-2469a979166f,RP2040,c1f819c0e5e1366b1abe6e53cc6aa04f5daa60d30fafebb2134fd44500e45af5,1.0,1.0,64,1400320,2319,7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a,129024,0.4921875,18691.40625,active,error,1,,350000,55,145,200,,,8.2,missing_energy,,,,,,,,,,,,,,,,0
+deef3621-f8ea-49f5-8dec-8834ea2fbf06,RP2040,1,231b60a3-5283-4aa2-bf4b-2469a979166f,RP2040,c1f819c0e5e1366b1abe6e53cc6aa04f5daa60d30fafebb2134fd44500e45af5,1.0,1.0,64,1400320,2319,7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a,213604,0.9493511111111111,22120.13333333333,active,error,1,,350000,55,145,200,,,8.2,missing_energy,,,,,,,,,,,,,,,,0
 ```
 
 ### Hardware communication failure
 
 ```csv
 run_id,study_id,trial_num,attempt_id,platform,architecture_id,L_s,S_s,mel_bins,MACs,params,model_hash,estimated_ram_bytes,violation_ratio,penalty_energy_mj,trial_status,measurement_status,RAM_pass,peak_ram_bytes,flash_bytes,logmel_latency_ms,inference_latency_ms,latency_ms,energy_mj,energy_source,measurement_time_s,measurement_failure_reason,valid_candidate,skipped,training_status,training_cache_hit,val_accuracy_fp32,val_accuracy,macro_f1,test_accuracy,test_macro_f1,epochs,training_time_s,total_trial_time_s,objective_f1,objective_energy_mj,training_failure_reason,restart_count
-deef3621-f8ea-49f5-8dec-8834ea2fbf06,RP2040,1,231b60a3-5283-4aa2-bf4b-2469a979166f,RP2040,c1f819c0e5e1366b1abe6e53cc6aa04f5daa60d30fafebb2134fd44500e45af5,1.0,1.0,64,1400320,2319,7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a,129024,0.4921875,18691.40625,active,error,,,,,,,,,4.2,connection_error,,,,,,,,,,,,,,,,0
+deef3621-f8ea-49f5-8dec-8834ea2fbf06,RP2040,1,231b60a3-5283-4aa2-bf4b-2469a979166f,RP2040,c1f819c0e5e1366b1abe6e53cc6aa04f5daa60d30fafebb2134fd44500e45af5,1.0,1.0,64,1400320,2319,7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a,213604,0.9493511111111111,22120.13333333333,active,error,,,,,,,,,4.2,connection_error,,,,,,,,,,,,,,,,0
 ```
 
 ## Interface limits and proposed extension

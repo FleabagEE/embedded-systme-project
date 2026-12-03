@@ -8,7 +8,16 @@ import uuid
 from pathlib import Path
 
 import yaml
-from protocol import OBJECTIVE_POLICY, Report, atomic, fields, penalty_values, write_json
+from protocol import (
+    OBJECTIVE_POLICY,
+    Report,
+    atomic,
+    energy_reference,
+    fields,
+    objective_fields,
+    penalty_values,
+    write_json,
+)
 
 PACKAGE = Path(__file__).resolve().parent
 
@@ -19,6 +28,7 @@ def publish(destination, timeout=None):
     settings = saved["settings"]
     env = settings["environment"]
     saved["objective_policy"] = OBJECTIVE_POLICY
+    saved["resolved_energy_reference_mj"] = energy_reference(settings)
     destination.mkdir(parents=True, exist_ok=False)
     saved["run_id"] = str(uuid.uuid4())
     atomic(destination / "config.txt", yaml.safe_dump(saved, sort_keys=False).encode())
@@ -60,7 +70,6 @@ def publish(destination, timeout=None):
         result = report.wait(
             row, started + (timeout or env["measurement_timeout_s"]), env["poll_interval_s"]
         )
-        ratio, penalty = penalty_values(result, settings)
         final = {
             **result,
             **fields(
@@ -72,15 +81,11 @@ def publish(destination, timeout=None):
                     training_time_s=0,
                     epochs=0,
                     skipped=0,
-                    valid_candidate=0,
-                    objective_f1=0,
-                    violation_ratio=ratio,
-                    penalty_energy_mj=penalty,
-                    objective_energy_mj=penalty,
                     total_trial_time_s=time.monotonic() - started,
                 )
             ),
         }
+        final.update(objective_fields(final, settings))
         report.change(number, result, final)
         report.prefix.append(final)
         print(f"{base}: {result['measurement_status']}", flush=True)

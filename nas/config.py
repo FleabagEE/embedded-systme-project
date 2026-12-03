@@ -13,6 +13,9 @@ from pathlib import Path
 
 import yaml
 
+from .audio import validate_stride, window_samples
+from .protocol import energy_reference
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULTS = ROOT / "configs/nas.yaml"
 BOARDS = ("RP2040", "ESP32-S3", "Pi4")
@@ -27,6 +30,29 @@ def digest(value):
 def board_value(mapping, board, mel):
     value = mapping[board]
     return value[str(mel)] if isinstance(value, dict) else value
+
+
+PLATFORM_FIELDS = {
+    "application": (
+        "platform_power_mw",
+        "ram_platform_kib",
+        "weights_in_ram",
+        "fixed_runtime_overhead_bytes",
+    ),
+    "proxy": ("macs_per_ms", "frontend_ms_64"),
+}
+
+
+def canonical_experiment(cfg):
+    """Compare resolved experiments, preserving the reference used by older studies."""
+    result = copy.deepcopy(cfg)
+    result["application"]["energy_reference_mj"] = energy_reference(cfg)
+    for section, keys in PLATFORM_FIELDS.items():
+        for key in keys:
+            result[section][key] = {b: cfg[section][key][b] for b in cfg["search"]["platforms"]}
+    if result["training"]["monitor"] == "val_acc":
+        result["training"]["monitor"] = "val_accuracy"
+    return result
 
 
 # Migration only: these keys existed in settings and immutable study snapshots.
@@ -65,9 +91,8 @@ def load_config(path, environment_overrides=None):
         cfg[section].update(fields)
     if environment_overrides:
         cfg["environment"].update(migrate_environment(environment_overrides))
-    a, e, s, t, q, p = (
-        cfg[k]
-        for k in ("application", "environment", "search", "training", "quantization", "proxy")
+    a, e, s, t, q = (
+        cfg[k] for k in ("application", "environment", "search", "training", "quantization")
     )
 
     def require(condition, field):
@@ -87,8 +112,10 @@ def load_config(path, environment_overrides=None):
         for key, val in fields.items():
             if type(val) is bool:
                 require(type(cfg[section][key]) is bool, key)
-    for key in ("L_s", "S_s"):
-        require(number(a[key]) and a[key] == 1, key)
+    window_samples(a["L_s"])
+    validate_stride(a["S_s"])
+    ref = a["energy_reference_mj"]
+    require(ref is None or (number(ref) and ref > 0), "energy_reference_mj")
     require(a["energy_limit_mj"] is None or number(a["energy_limit_mj"]), "energy_limit_mj")
     for key, choices in dict(
         host=("local", "colab"),
@@ -109,6 +136,14 @@ def load_config(path, environment_overrides=None):
             isinstance(e[key], str) and e[key].strip(),
             f"environment.{key}: provide a nonempty path for {e['host']} execution",
         )
+    for key in (
+        "feature_cache_dir",
+        "local_cache_dir",
+        "local_dataset_path",
+        "raw_archive",
+        "training_cache_dir",
+    ):
+        require(e[key] is None or (isinstance(e[key], str) and e[key].strip()), key)
     for group, keys in [
         (e, ["trials", "n_startup_trials"]),
         (t, ["epochs", "batch_size"]),
@@ -123,7 +158,10 @@ def load_config(path, environment_overrides=None):
         require(number(group[key]) and group[key] > 0, key)
     require(q["mode"] == "int8_ptq", "mode")
     require(s["depth"] == 3, "depth")
-    for key in ("optimizer", "monitor", "training_crops", "online_augmentation"):
+    require(t["monitor"] in ("val_loss", "val_acc", "val_accuracy"), "monitor")
+    if t["monitor"] == "val_acc":
+        t["monitor"] = "val_accuracy"
+    for key in ("optimizer", "training_crops", "online_augmentation"):
         require(t[key] == default["training"][key], key)
 
     def subset(values, allowed):
@@ -134,7 +172,8 @@ def load_config(path, environment_overrides=None):
             and all(any(type(v) is type(x) and v == x for x in allowed) for v in values)
         )
 
-    for key in ("platforms", "mel_bins", "blocks_per_stage", "conv_types", "kernels"):
+    require(subset(s["platforms"], BOARDS), "platforms")
+    for key in ("mel_bins", "blocks_per_stage", "conv_types", "kernels"):
         require(subset(s[key], ([64, 128] if key == "mel_bins" else default["search"][key])), key)
     require(
         isinstance(s["widths_by_stage"], list)
@@ -145,28 +184,36 @@ def load_config(path, environment_overrides=None):
         ),
         "widths_by_stage",
     )
-    for group, key in [
-        (a, "platform_power_mw"),
-        (a, "ram_platform_kib"),
-        (a, "weights_in_ram"),
-        (a, "fixed_runtime_overhead_bytes"),
-        (p, "macs_per_ms"),
-        (p, "frontend_ms_64"),
-    ]:
-        require(isinstance(group[key], dict) and set(group[key]) == set(BOARDS), key)
-        for board, value in group[key].items():
-            if isinstance(value, dict):
-                require(key in ("weights_in_ram", "fixed_runtime_overhead_bytes"), key)
-                value = {str(k): v for k, v in value.items()}
-                require(set(map(str, s["mel_bins"])) <= value.keys() <= {"64", "128"}, key)
-                group[key][board] = value
-            for v in value.values() if isinstance(value, dict) else [value]:
-                if key == "weights_in_ram":
-                    require(type(v) is bool, key)
-                elif key == "fixed_runtime_overhead_bytes":
-                    require(type(v) is int and v >= 0, key)
-                else:
-                    require(number(v) and v > 0, key)
+    active = s["platforms"]
+    for section, keys in PLATFORM_FIELDS.items():
+        for key in keys:
+            # Inherited list positions always belong to the default board order.
+            order = active if key in supplied.get(section, {}) else default["search"]["platforms"]
+            value = cfg[section][key]
+            if isinstance(value, list):
+                require(
+                    len(value) == len(order),
+                    f"{section}.{key} needs {len(order)} entries for {order}",
+                )
+                mapping = dict(zip(order, value))
+            else:
+                require(isinstance(value, dict) and set(active) <= value.keys() <= set(BOARDS), key)
+                mapping = value
+            for board, value in mapping.items():
+                if isinstance(value, dict):
+                    require(key in ("weights_in_ram", "fixed_runtime_overhead_bytes"), key)
+                    require(len(value) == len(set(map(str, value))), key)
+                    value = {str(k): v for k, v in value.items()}
+                    require(set(map(str, s["mel_bins"])) <= value.keys() <= {"64", "128"}, key)
+                    mapping[board] = value
+                for v in value.values() if isinstance(value, dict) else [value]:
+                    if key == "weights_in_ram":
+                        require(type(v) is bool, key)
+                    elif key == "fixed_runtime_overhead_bytes":
+                        require(type(v) is int and v >= 0, key)
+                    else:
+                        require(number(v) and v > 0, key)
+            cfg[section][key] = {board: mapping[board] for board in active}
     if any(
         board_value(a["fixed_runtime_overhead_bytes"], b, m) == 0
         for b in s["platforms"]

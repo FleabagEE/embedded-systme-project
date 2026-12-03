@@ -63,9 +63,9 @@
   ],
   "dummy_sha256": "7ff9dae097f5d70bab04664df698e5d283e538e65726fed17a424bb29a3c3d3a",
   "energy_limit_mj": null,
-  "estimated_ram_bytes": 129024,
+  "estimated_ram_bytes": 208096,
   "feature_manifest": "features_64/manifest.json",
-  "fixed_runtime_overhead_bytes": 0,
+  "fixed_runtime_overhead_bytes": 79072,
   "frontend": {
     "L_s": 1,
     "center": true,
