@@ -1,0 +1,3 @@
+[submodule "hardware/crest"]
+	path = hardware/crest
+	url = https://github.com/FleabagEE/crest

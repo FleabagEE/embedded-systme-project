@@ -1,0 +1,125 @@
+# Published copy: dataset_drive_path and output_root are replaced by <drive>/... (the Colab
+# Google Drive mount prefix is removed). Everything else is byte-identical to the run's config.txt.
+run_id: 1b4210bd-48d2-4a74-aee7-b92da711cb47
+settings:
+  application:
+    L_s: 1.0
+    S_s: 1.0
+    energy_limit_mj: null
+    energy_reference_mj: null
+    platform_power_mw:
+      RP2040: 100
+      ESP32-S3: 225
+      Pi4: 7500
+    ram_platform_kib:
+      RP2040: 219.7265625
+      ESP32-S3: 4096
+      Pi4: 4194304
+    weights_in_ram:
+      RP2040: false
+      ESP32-S3: false
+      Pi4: true
+    fixed_runtime_overhead_bytes:
+      RP2040: 84580
+      ESP32-S3: 79072
+      Pi4: 0
+  environment:
+    host: colab
+    measurement: HIL
+    hw_selection: joint
+    trials: 150
+    skip_training: false
+    sampler: MOTPE
+    sampler_seed: 42
+    n_startup_trials: 30
+    measurement_timeout_s: 240
+    poll_interval_s: 10
+    resume: true
+    training_cache_dir: null
+    training_cache: true
+    run_name: NoSkip
+    dataset_drive_path: <drive>/EmbeddedSystem/UrbanSound8K
+    output_root: <drive>/EmbeddedSystem/CREST
+    feature_cache_dir: null
+    local_cache_dir: null
+    raw_archive: null
+    local_dataset_path: null
+  search:
+    platforms:
+    - RP2040
+    - ESP32-S3
+    - Pi4
+    mel_bins:
+    - 64
+    - 128
+    depth: 3
+    blocks_per_stage:
+    - 1
+    - 2
+    conv_types:
+    - SC
+    - DW
+    - IR2
+    - IR4
+    kernels:
+    - - 3
+      - 3
+    - - 5
+      - 1
+    - - 1
+      - 5
+    widths_by_stage:
+    - - 16
+      - 24
+    - - 24
+      - 32
+    - - 32
+      - 48
+  training:
+    epochs: 55
+    patience: 10
+    monitor: val_accuracy
+    batch_size: 128
+    optimizer: Adam
+    learning_rate: 0.001
+    training_seed: 42
+    online_augmentation: false
+    training_crops: 3
+    test_every_trial: true
+  quantization:
+    mode: int8_ptq
+    representative_samples: 200
+  proxy:
+    macs_per_ms:
+      RP2040: 4500
+      ESP32-S3: 70000
+      Pi4: 1500000
+    frontend_ms_64:
+      RP2040: 460
+      ESP32-S3: 67
+      Pi4: 10
+resolved_energy_reference_mj: 7500.0
+objective_policy: validation-macro-f1-window-energy-hil-outcomes-v3
+versions:
+  python: 3.11.13
+  git_sha: 6cba5746c63f3d1db80965589e81e36b019e08be
+  tensorflow: 2.15.1
+  keras: 2.15.0
+  optuna: 4.5.0
+  numpy: 1.26.4
+  librosa: 0.11.0
+  soundfile: 0.14.0
+  PyYAML: 6.0.3
+  matplotlib: 3.11.2
+  soxr: 1.2.0
+  scipy: 1.17.1
+cache_fingerprints:
+  64: 637eb8a83399d8eb30f09dda08fe51e9266fcfe915f3a607f5f97f8bfbda4df9
+  128: 73277a68e94600d57a631ec22af8f91255b8f5e66751cba1854bdef7bad3cfc2
+assumptions:
+- Platform powers and reference RAM are user assumptions.
+- Estimated RAM = live INT8 activations + optional TFLite file size + one-second baseline
+  overhead + extra PCM16 bytes for longer windows.
+- Zero fixed overhead is uncalibrated. Backend scratch and allocation can differ.
+resume_rng: New seeded sampler stream on resume. Completed evidence and pending proposal
+  are replayed.
