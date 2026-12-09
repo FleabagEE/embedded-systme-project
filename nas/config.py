@@ -120,7 +120,7 @@ def load_config(path, environment_overrides=None):
     for key, choices in dict(
         host=("local", "colab"),
         measurement=("proxy", "HIL"),
-        sampler=("MOTPE", "Random"),
+        sampler=("MOTPE", "Random", "NSGA-II"),
         hw_selection=("joint", "separate"),
     ).items():
         require(e[key] in choices, key)
@@ -151,6 +151,9 @@ def load_config(path, environment_overrides=None):
     ]:
         for key in keys:
             require(type(group[key]) is int and group[key] > 0, key)
+    require(type(e["population_size"]) is int and e["population_size"] >= 2, "population_size")
+    if e["sampler"] == "NSGA-II" and e["run_name"] == default["environment"]["run_name"]:
+        e["run_name"] += "_nsga2"
     require(q["representative_samples"] == 200, "representative_samples must be 200")
     for group, key in [(t, "patience"), (e, "sampler_seed"), (t, "training_seed")]:
         require(type(group[key]) is int and 0 <= group[key] < 2**32, key)

@@ -311,6 +311,67 @@ class Contract(unittest.TestCase):
         self.assertAlmostEqual(hypervolume(points, 10), 0.58)
         self.assertEqual(hypervolume([], 10), 0)
 
+    def test_nsga2_population_and_replay(self):
+        from nas.run import setup
+        from optuna.trial import TrialState
+
+        cfg = self.config_with({"environment": {"sampler": "NSGA-II", "population_size": 2}})
+        self.assertEqual(cfg["environment"]["run_name"], "audio_nas_nsga2")
+        for invalid in (1, True, 2.5):
+            with self.assertRaisesRegex(ValueError, "population_size"):
+                self.config_with({"environment": {"population_size": invalid}})
+        for name in ("joint", "Pi4"):
+            live = search.study(cfg, name, 0)
+            restored = search.study(cfg, name, 4)
+            options = search.choices(cfg, name)
+            self.assertEqual(options, search.choices(self.cfg, name))
+            self.assertEqual("platform" in options, name == "joint")
+            for number, (f1, energy, valid) in enumerate(
+                [(".7", "50", "1"), ("", "", "0"), ("0", "16000", "0"), (".8", "40", "1")], 1
+            ):
+                row = dict(
+                    trial_num=str(number),
+                    objective_f1=f1,
+                    objective_energy_mj=energy,
+                    valid_candidate=valid,
+                )
+                trial = live.ask()
+                params = {
+                    key: trial.suggest_categorical(key, values) for key, values in options.items()
+                }
+                search.tell(live, trial, row)
+                search.replay(restored, options, params, row)
+                self.assertEqual(live.trials[-1].params, restored.trials[-1].params)
+                self.assertEqual(
+                    live.trials[-1].system_attrs.get("constraints"),
+                    restored.trials[-1].system_attrs.get("constraints"),
+                )
+                self.assertEqual(live.trials[-1].state, restored.trials[-1].state)
+                self.assertEqual(live.trials[-1].values, restored.trials[-1].values)
+            for study in (live, restored):
+                self.assertEqual(study.trials[1].state, TrialState.FAIL)
+                self.assertNotIn("constraints", study.trials[1].system_attrs)
+                self.assertEqual(tuple(study.trials[2].system_attrs["constraints"]), (1,))
+                self.assertEqual([t.number for t in study.sampler.get_population(study, 0)], [0, 2])
+                self.assertEqual([t.number for t in study.sampler.get_population(study, 1)], [3])
+                child = study.ask()
+                for key, values in options.items():
+                    self.assertIn(child.suggest_categorical(key, values), values)
+                self.assertEqual(len(study.sampler.get_parent_population(study, 1)), 2)
+        changed = self.config_with({"environment": {"sampler": "NSGA-II", "population_size": 3}})
+        folder = self.folder / "nsga2"
+        folder.mkdir()
+        data = {64: {"fingerprint": "test"}}
+        setup(folder, cfg, data)
+        with self.assertRaisesRegex(ValueError, "population_size"):
+            setup(folder, changed, data)
+        for sampler in ("MOTPE", "Random"):
+            other = self.config_with(
+                {"environment": {"sampler": sampler, "run_name": "audio_nas_nsga2"}}
+            )
+            with self.assertRaisesRegex(ValueError, "sampler"):
+                setup(folder, other, data)
+
     def test_outcomes_live_and_replayed(self):
         from optuna.trial import TrialState
         from nas.protocol import objective_fields, verify_outcome, Conflict, RAM_POLICY
@@ -545,6 +606,7 @@ class Contract(unittest.TestCase):
             run_id = setup(study, cfg, data)
         path = study / "config.txt"
         snapshot = yaml.safe_load(path.read_text())
+        snapshot["settings"]["environment"].pop("population_size")  # Pre-NSGA-II snapshot
         snapshot["settings"]["environment"].update(legacy)
 
         path.write_text(yaml.safe_dump(snapshot))
