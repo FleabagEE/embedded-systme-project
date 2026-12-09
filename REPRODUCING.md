@@ -88,7 +88,7 @@ definitions and the measured constants are in [`hardware/README.md`](hardware/RE
 
 ### 6. Settings of the published runs
 
-All six runs used:
+All eight run folders used:
 - measurement: 10 timed runs after 3 warm-up runs, median;
 - Pi: 1 thread;
 - ESP32-S3: measured active/listen power (`energy_source` = `measured` when S = L);
@@ -96,7 +96,8 @@ All six runs used:
 - the worker from the fork's `feat/hil-worker` branch. The worker logs do not record a commit, so the
   exact commit per run is not recorded. `half_L` (L = 0.5 s) ran after the 0.5 s log-mel windows and the
   S − L overlap energy model were merged (`259a468`); the tag `course-hil-2026-12` is that code plus the
-  run analysis and a publishing cleanup (no worker code changes).
+  run analysis and a publishing cleanup (no worker code changes). The submodule now points at
+  `52ac715`, which adds the baseline2 / NSGA2 analysis and the E1 figures (no worker code changes).
 
 The comparison of the runs is in [`results/nas_comparison/summary.md`](results/nas_comparison/summary.md).
 

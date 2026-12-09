@@ -10,7 +10,7 @@ submodule:
 
 | Path | What |
 |---|---|
-| [`crest/`](crest) | submodule → [FleabagEE/crest](https://github.com/FleabagEE/crest) at tag `course-hil-2026-12` (`92960fe`) |
+| [`crest/`](crest) | submodule → [FleabagEE/crest](https://github.com/FleabagEE/crest) at `52ac715` (`feat/hil-worker`; the earlier tag `course-hil-2026-12` is `92960fe`) |
 | `crest/src/crest/hil_worker.py` | the worker (polls the run folder, verifies, dispatches, commits) |
 | `crest/src/crest/hil_backends.py` | RP2040 / ESP32-S3 (latency bench) and Pi 4 (LiteRT over SSH) backends |
 | `crest/sketches/crest_inference_latency.ino` | the MCU measurement firmware (TFLM, watchdog) |
