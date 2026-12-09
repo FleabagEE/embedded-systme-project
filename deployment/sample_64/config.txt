@@ -1,0 +1,106 @@
+run_id: deef3621-f8ea-49f5-8dec-8834ea2fbf06
+objective_policy: validation-macro-f1-window-energy-hil-outcomes-v3
+settings:
+  application:
+    L_s: 1.0
+    S_s: 1.0
+    energy_limit_mj: null
+    platform_power_mw:
+      RP2040: 100
+      ESP32-S3: 225
+      Pi4: 7500
+    ram_platform_kib:
+      RP2040: 219.7265625
+      ESP32-S3: 4096
+      Pi4: 4194304
+    weights_in_ram:
+      RP2040: false
+      ESP32-S3: false
+      Pi4: true
+    fixed_runtime_overhead_bytes:
+      RP2040: 84580
+      ESP32-S3: 79072
+      Pi4: 0
+  environment:
+    host: local
+    measurement: HIL
+    hw_selection: separate
+    trials: 3
+    skip_training: true
+    sampler: MOTPE
+    sampler_seed: 42
+    n_startup_trials: 10
+    measurement_timeout_s: 120
+    poll_interval_s: 2
+    resume: true
+    training_cache: true
+    run_name: hardware_sample_64
+    dataset_drive_path: /content/drive/MyDrive/EmbeddedSystem/UrbanSound8K
+    output_root: /content/drive/MyDrive/EmbeddedSystem/CREST
+    feature_cache_dir: null
+    local_cache_dir: null
+    raw_archive: null
+    local_dataset_path: UrbanSound8K
+  search:
+    platforms:
+    - RP2040
+    - ESP32-S3
+    - Pi4
+    mel_bins:
+    - 64
+    depth: 3
+    blocks_per_stage:
+    - 1
+    conv_types:
+    - DW
+    kernels:
+    - - 3
+      - 3
+    widths_by_stage:
+    - - 16
+    - - 24
+    - - 32
+  training:
+    epochs: 55
+    patience: 8
+    monitor: val_loss
+    batch_size: 128
+    optimizer: Adam
+    learning_rate: 0.001
+    training_seed: 42
+    online_augmentation: false
+    training_crops: 3
+    test_every_trial: true
+  quantization:
+    mode: int8_ptq
+    representative_samples: 200
+  proxy:
+    macs_per_ms:
+      RP2040: 4500
+      ESP32-S3: 70000
+      Pi4: 1500000
+    frontend_ms_64:
+      RP2040: 460
+      ESP32-S3: 62
+      Pi4: 5
+versions:
+  python: 3.11.17
+  git_sha: 1de7474d4c2451ac1995e90abb30bf48b95ea580
+  tensorflow: 2.15.1
+  keras: 2.15.0
+  optuna: 4.5.0
+  numpy: 1.26.4
+  librosa: 0.11.0
+  soundfile: 0.14.0
+  PyYAML: 6.0.3
+  matplotlib: 3.11.2
+  soxr: 1.1.0
+  scipy: 1.17.1
+cache_fingerprints:
+  64: 637eb8a83399d8eb30f09dda08fe51e9266fcfe915f3a607f5f97f8bfbda4df9
+assumptions:
+- Platform powers and reference RAM are user assumptions.
+- Estimated RAM = live INT8 activations + optional TFLite file size + fixed overhead.
+- Zero fixed overhead is uncalibrated. Backend scratch and allocation can differ.
+resume_rng: New seeded sampler stream on resume. Completed evidence and pending proposal
+  are replayed.

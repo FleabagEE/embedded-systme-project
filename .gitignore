@@ -4,3 +4,6 @@ __pycache__/
 features/*
 !features/.gitkeep
 .pytest_cache/
+communications/
+.nas-deps/
+.nas-work/
