@@ -77,6 +77,9 @@ def proposal_params(req, study_id):
 def semantic(cfg):
     result = canonical_experiment(cfg)
     result["environment"] = migrate_environment(result["environment"])
+    if result["environment"]["sampler"] != "NSGA-II":
+        # Older MOTPE/Random snapshots predate this sampler-specific field.
+        result["environment"].pop("population_size", None)
     for k in (
         "host",
         "resume",

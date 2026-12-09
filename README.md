@@ -45,6 +45,17 @@ For another dataset, pass the manifest's parent directory to `package`. Upload t
 
 In Colab, `feature_cache_dir` selects the persistent store and `local_cache_dir` defaults to `/content/feature-cache`. Keep one source dataset per store. The notebook's `prepare` and `run` cells validate and use the local staged arrays, including the same 200 representative training rows. A compatible cache can be used even when the raw audio path is unavailable. On a miss, supply `dataset_drive_path` with the UrbanSound8K root containing `metadata/UrbanSound8K.csv` and `audio/fold1/` through `fold10/`. An optional `raw_archive` setting points to a dataset ZIP; a sibling `UrbanSound8K.zip` is also detected. The host stages raw data on local disk before preprocessing and publishes the completed cache into the persistent store. Older caches without a portable source inventory require one rebuild. Study and worker files continue to use `<output_root>/<run_name>/`.
 
+## Joint sampler ablation
+
+The default sampler is MOTPE. To run NSGA-II from Colab:
+
+1. Open `run_nas.ipynb` from the revision containing NSGA-II. In the first cell choose `BRANCH = "feature/nsga2-sampler"` before merge (or `crest_integration` after merge). Use a fresh checkout path if your current checkout is on a different branch.
+2. Choose `hw_selection = "joint"`, `sampler = "NSGA-II"`, `population_size = 25`, `sampler_seed = 42` and `run_name = "audio_nas_nsga2"`. Population size is an integer of at least 2. The default name `audio_nas` resolves to `audio_nas_nsga2` for this sampler.
+3. Mount Drive, select the checkout, run environment setup, then run `nas("check")`. Check the resolved sampler and run name. Skip `nas("prepare")` if the feature cache is ready. Run `nas("run")`. With Colab defaults the directory is `/content/drive/MyDrive/EmbeddedSystem/CREST/audio_nas_nsga2`. To resume, repeat setup with the same sampler, population size and run name.
+4. For the two controls, use `MOTPE` and `Random` with distinct run names, for example `audio_nas_motpe` and `audio_nas_random`. Keep the checkout, platform order, budget, seed, measurement mode, skip policy, dataset and training settings identical. Match the initial training-cache contents if comparing computational cost. Pass all three run names to `analysis_colab.ipynb` in strict compare mode.
+
+`configs/nsga2.yaml` is the equivalent minimal override for the CLI. Run `python run_nas.py check --config configs/nsga2.yaml` to validate it. NSGA-II uses the existing stage categories and the same feasible/infeasible flag as constrained MOTPE. The board is sampled in joint mode and fixed in each separate study. A scored infeasible trial counts toward population size; an infrastructure FAIL consumes a budget slot without becoming a parent. Offspring begin after one population of COMPLETE trials **per study**. The slot budget can end partway through a generation. Replay restores the recorded proposals, constraints and generation membership; the existing resume seed policy can change subsequent draws.
+
 ## Local proxy smoke test
 
 Use Python 3.11 in the `tinyml-tf` environment. The fixture command generates 100 short WAV files across all ten folds. Run it once for a fresh fixture directory. The smoke search uses actual feature extraction, optimization, INT8 conversion, and interpreter evaluation. Its synthetic audio and proxy measurements serve as software tests.
