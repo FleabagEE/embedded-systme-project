@@ -1,4 +1,65 @@
-# Platform-aware audio NAS
+# Right Model, Right Board: Joint Model–Platform Selection for Acoustic Event Detection
+
+**Project 5 (P05), ECE M202A, Fall 2026** · Ching-Yu Cheng and Ping-Hung Chen · Mentor: Joseph Zales
+
+- **Website (final report):** <https://fleabagee.github.io/embedded-systme-project/>
+- **Reproducing the results:** [REPRODUCING.md](REPRODUCING.md)
+- **Who did what:** [CONTRIBUTIONS.md](CONTRIBUTIONS.md)
+- **Slides:** [final presentation (Dec 10, 2026)](docs/slides/final-presentation.pdf) ·
+  [midterm checkpoint (Nov 10, 2026)](docs/slides/midterm-checkpoint.pdf)
+
+## What this project does
+
+A hardware-in-the-loop neural architecture search for sound classification (UrbanSound8K) that chooses
+the **architecture and the board together**: Arduino Nano RP2040 Connect, Seeed XIAO ESP32-S3 Sense or
+Raspberry Pi 4. Every candidate is measured on the board it chose. Latency includes the on-board log-mel
+front end; energy per decision combines measured time with per-board power (INA228-measured on the
+ESP32-S3). It extends CREST (Zales et al., arXiv:2606.15004).
+
+## Main findings (1,100 hardware evaluations, eight runs)
+
+- With a 1 s window, no RP2040 model meets the 1 s deadline (the front end alone takes 475 ms); with a
+  0.5 s window, two do, and ESP32-S3 median latency falls from 193 to 122 ms.
+- Joint search spends 18–28 evaluations on the RP2040 (two seeds) vs a fixed 50 in per-board search.
+- Constraint-aware MOTPE: 10 infeasible evaluations after start-up vs 44 for Random (one seed each).
+- Stopping training for infeasible candidates saves about 10–12 % of training epochs.
+- Random-weight and trained models match on the boards within 0.85 % (time) and 0.04 % (RAM).
+- F1 gaps (up to 0.036) and hypervolume differences (about 1–2 %) between designs are within training noise and
+  seed variation; we do not claim that one design finds better models.
+
+Full results and caveats: [`results/nas_comparison/summary.md`](results/nas_comparison/summary.md).
+
+## Implemented and tested
+
+Joint and per-board search with MOTPE, Random and NSGA-II; skip-training; resume after host or worker
+restarts; a three-board HIL worker; a bit-exact q31 log-mel front end on both MCUs; the energy model and
+analysis. **Limitations:** mostly one seed per design; power measured on the ESP32-S3 only (sleep power
+bounded, not measured); the final models were not re-measured with trained weights.
+
+## Repository layout
+
+| Path | Purpose | Entry point |
+|---|---|---|
+| [`nas/`](nas), `run_nas.py`, `run_nas.ipynb`, [`configs/`](configs) | Host: search, training, int8 export, protocol, analysis | `run_nas.ipynb` (Colab) or `python run_nas.py {check,prepare,run,analyze}` |
+| [`hardware/`](hardware/README.md) | HIL worker, firmware, wiring and setup; worker code is the submodule `hardware/crest` | `python -m crest.hil_worker <run folder>` (see REPRODUCING.md) |
+| [`results/`](results/README.md) | Run data for all eight runs, cross-run comparison, figures | `hardware/crest/analysis_scripts/nas_comparison/compare_runs.py` |
+| `analysis_colab.ipynb` | Host-side offline analysis on Colab | |
+| [`validation/`](validation) | Host unit tests and smoke fixtures | `python -m unittest -v validation.test_nas` |
+| [`profiling/`](profiling), [`deployment/`](deployment), [`quantization/`](quantization) | Midterm-stage profiling and int8 validation of the 48 fixed models | |
+| `docs/slides/`, `docs/figures/` | Presentation PDFs and sources; website figures | |
+| `index.md` | Project website (GitHub Pages) | |
+| `Hardware_Integration_Guide.md`, `HIL_write.md`, `IMPLEMENTATION_REPORT.md`, `Codex_NAS_Implementation.md` | Development notes: host–worker interface spec, implementation record | |
+
+```bash
+git clone --recurse-submodules https://github.com/FleabagEE/embedded-systme-project
+```
+
+Data: UrbanSound8K is not included (CC BY-NC 3.0); see REPRODUCING.md. Reused code: CREST
+(BSD-3-Clause, `nas/LICENSE-CREST`).
+
+---
+
+# Host (NAS) guide: platform-aware audio NAS
 
 Search UrbanSound8K architectures and target boards with two objectives, validation INT8 macro-F1 and energy per release period. The default search covers 110,592 architectures and 331,776 architecture–platform pairs. One host runs the configured trial budget sequentially. Both local and Colab use `run_nas.py` and the settings in `configs/nas.yaml`.
 
