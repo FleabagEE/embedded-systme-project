@@ -5,14 +5,10 @@ the hardware side, joined by a shared run-folder protocol.
 
 ## Ping-Hung Chen — search and training (host)
 
-- Designed the search: search space adaptation from CREST, constraint policy, infeasibility penalties,
-  objective policy v3, and the MOTPE / Random / NSGA-II samplers.
-- Implemented the Colab host (`nas/`, `run_nas.py`, `run_nas.ipynb`): training, int8 export of random-weight
-  and trained models, feature cache, and the host side of the protocol (`nas/protocol.py`).
-- Implemented resume, conflict recovery and trial rollback.
-- Designed and ran the host side of all eight runs; host-side analysis (`analysis_colab.ipynb`,
-  training-time and epoch tables).
-- Wrote the host sections of the report, README and REPRODUCING.md.
+- Adapted CREST’s CNN stages for UrbanSound8K and implemented the Optuna host for joint architecture–board search and fixed-board studies. Integrated constrained MOTPE and NSGA-II, the Random control, and the two-objective scoring and failure policy.
+- Implemented the deterministic fold and crop pipeline, train-only log-mel normalisation, feature caching, and training reuse across boards. Integrated Keras training and checkpoint selection with INT8 calibration, dummy and trained TFLite export, and interpreter-based validation and test metrics.
+- Implemented the host side of the shared CSV protocol, including skip-training, restart replay and trial rollback. Operated the Colab search and training side of the seven main runs, including the Pi re-run.
+- Implemented host-side offline analysis of Pareto fronts, search progress, board allocation and training effort. The published cross-run comparison and hardware measurements are credited below.
 
 ## Ching-Yu (Tiffany) Cheng — hardware and measurement (HIL worker)
 
@@ -23,7 +19,7 @@ the hardware side, joined by a shared run-folder protocol.
   C model and against librosa; measured log-mel times for 1 s and 0.5 s windows on all boards.
 - Ran the random-vs-trained-weights check (E1).
 - Calibrated ESP32-S3 power with the INA228 and built the energy model.
-- Operated the hardware side of all eight runs (boards, USB pass-through, Pi network, worker).
+- Operated the hardware side of the seven main runs, including the Pi re-run (boards, USB pass-through, Pi network, worker).
 - Wrote the cross-run integrity checks and comparison (`compare_runs.py`, `results/nas_comparison/`), and
   the hardware sections of the report, README and REPRODUCING.md.
 

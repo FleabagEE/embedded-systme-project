@@ -11,8 +11,8 @@ Mentor: Joseph Zales · ECE M202A, Fall 2026, Prof. Mani Srivastava
 [Earlier milestones](#earlier-milestones).
 
 Quick links: [Repository](https://github.com/FleabagEE/embedded-systme-project) ·
-[Reproducing the results](https://github.com/FleabagEE/embedded-systme-project/blob/main/REPRODUCING.md) ·
-[Contributions](https://github.com/FleabagEE/embedded-systme-project/blob/main/CONTRIBUTIONS.md) ·
+[Reproducing the results](REPRODUCING.md) ·
+[Contributions](CONTRIBUTIONS.md) ·
 [Final presentation (PDF, Dec 10, 2026)](docs/slides/final-presentation.pdf) ·
 [Midterm checkpoint (PDF, Nov 10, 2026)](docs/slides/midterm-checkpoint.pdf)
 
@@ -25,25 +25,25 @@ $4 microcontroller or on a Raspberry Pi. The best neural network depends on the 
 accurate and cheap on one board may not fit in memory, or may miss the one-second deadline, on another.
 Neural architecture search (NAS) usually fixes the board first and searches models for it.
 
-We built a search that chooses **the architecture and the board together**, and measures every candidate
-on the real board it chose: an Arduino Nano RP2040 Connect, a Seeed XIAO ESP32-S3 Sense and a Raspberry
+We built a search that chooses **the architecture and the board together**, and requests a hardware evaluation
+on the board it chose: an Arduino Nano RP2040 Connect, a Seeed XIAO ESP32-S3 Sense and a Raspberry
 Pi 4. Latency includes the on-board audio front end (log-mel), and energy per decision combines measured
 time with per-board power, measured with an INA228 on the ESP32-S3.
 
-Across 1,100 hardware evaluations in eight runs we found:
+We recorded 1,100 trial slots, including the original and replacement Raspberry Pi segments of the separate search.
+The following comparisons use the 1,050 trials in the seven main runs.
 
-- **The application spec decides which boards are viable.** With a 1 s audio window, no RP2040 model meets
-  the 1 s deadline in any run, because the front end alone takes 475 ms. With a 0.5 s window, two do,
+- **The application spec decides which boards are viable.** With a 1 s audio window, no sampled RP2040 model passes
+  both RAM and deadline checks; the 64-mel front end uses 475 ms before inference. With a 0.5 s window, two do,
   and the ESP32-S3 median latency falls from 193 to 122 ms.
 - **The joint search moves its budget away from boards that cannot meet the deadline:** 18–28 RP2040
   evaluations in two seeds, against a fixed 50 in per-board search.
 - **A constraint-aware sampler wastes fewer evaluations on infeasible candidates** than random search:
   10 vs 44 after start-up (one seed each).
-- **Stopping training once hardware rejects a candidate saves about 10–12 % of training epochs.**
+- **With skip-training enabled, non-valid trials used 438 fewer epochs across two unpaired runs.**
 - **Random-weight models time and allocate like trained ones** (within 0.85 % and 0.04 %), which is what
   lets the board be measured while the model trains.
-- **F1 gaps (up to 0.036) and hypervolume differences (about 1–2 %) between search designs are within training
-  noise and seed variation**, so we do not claim that one design finds better models.
+- **The experiments do not establish a search-quality ranking.** Board-specific F1 gaps reached 0.036, compared with a 90th percentile of 0.037 across retrained pairs. Hypervolume differed by about 1–2 % between designs, with only one or two seeds per design.
 
 ---
 
@@ -75,7 +75,7 @@ Sub-questions, each answered by one comparison in [Section 6](#6-results):
 
 **How the scope changed.** At the midterm we selected among 48 fixed, pre-trained models, which an
 exhaustive comparison solves. Following the feedback from Prof. Srivastava and our mentor, the final
-project searches a large architecture space (110,592 architectures, 331,776 architecture–board pairs)
+project searches a large architecture space (110,592 stage configurations per mel resolution)
 with the board as a search variable, and measures each candidate on hardware during the search.
 
 ---
@@ -99,7 +99,7 @@ candidates; Optuna's samplers; TensorFlow Lite Micro and LiteRT.
    the log-mel front end ported to both microcontrollers and verified against the training front end.
 3. **Application-specific window and stride.** The study takes L and S as inputs; we ran L = 1 s and
    L = 0.5 s at S = 1 s.
-4. **One HIL worker for three different boards**, running unattended for 1,100 evaluations, with
+4. **One HIL worker for three different boards**, serving experiments with 1,100 recorded trial slots, with
    board-level power measured on the ESP32-S3.
 5. **An experimental comparison** of joint vs per-board search, samplers, skip-training and window
    length, with a measured training-noise estimate to decide which differences are real.
@@ -116,7 +116,7 @@ candidates; Optuna's samplers; TensorFlow Lite Micro and LiteRT.
 The **host** (Colab with a GPU, `nas/`) runs the Optuna study and trains candidates. The **HIL worker**
 (a Linux machine with the boards attached, [`hardware/crest`](hardware/README.md)) measures them. They
 share one run folder on Google Drive and communicate through a row-based protocol in `report.csv`
-(`nas/protocol.py`).
+([HIL protocol](hardware/HIL_PROTOCOL.md)).
 
 For every trial:
 
@@ -129,20 +129,26 @@ For every trial:
 ### 3.2 Search space, objectives and constraints
 
 - **Task and data:** UrbanSound8K, 10 classes, 16 kHz. Folds 1–8 train, fold 9 validation, fold 10
-  test. Training uses three fixed 1 s crops per clip; evaluation uses the centre crop.
+  test. Training uses three deterministic L-second crops per clip; evaluation uses the centre crop.
 - **Architecture:** three stages, each choosing its block count, operator (standard, depthwise,
   inverted-residual ×2 or ×4), time–frequency kernel and width; global pooling and a 10-class
-  softmax. The search also chooses 64 or 128 mel bands.
+  softmax. Each stage repeats its chosen operator and kernel for one or two blocks. Each has
+  48 choices (2 block counts × 4 operators × 3 kernels × 2 widths). The experiments searched
+  64 and 128 mel bands, giving 48³ × 2 × 3 = 663,552 model–board combinations.
 - **Board:** RP2040, ESP32-S3 or Pi 4 (joint search), or fixed per study (separate search).
 - **Objectives:** maximise validation macro-F1 of the int8 model; minimise energy per decision (mJ).
-- **Constraints:** RAM within the board's limit, and latency = log-mel + inference ≤ S.
+- **Constraints:** RAM within the board's limit, and log-mel plus inference latency within the stride S. The optional energy cap was unset.
+  Once the worker returns a result, its explicit RAM verdict determines RAM fit.
 - **Infeasible candidates** are not discarded: Optuna is told F1 = 0 and a penalty energy, so it learns
   where the limits are. For a RAM failure the penalty is 2·E_ref·max(1.01, r), otherwise E_ref·(2 + r),
-  with r the RAM ratio and E_ref = 7,500 mJ.
-- **Samplers:** constrained multi-objective TPE (MOTPE, Optuna 4.5.0, 30 start-up trials), Random, and
+  with r the host-estimated RAM divided by board RAM and E_ref = 7,500 mJ.
+- **Samplers:** constrained multi-objective TPE (MOTPE, Optuna 4.5.0, 30 start-up trials in joint MOTPE, 10 per board in separate), Random, and
   NSGA-II (population 30).
 - **Training:** up to 55 epochs, early stopping with patience 10 on validation accuracy, int8
-  post-training quantisation.
+  post-training quantisation. Adam uses a learning rate of 0.001 and batches of 128. The host restores
+  the best FP32 weights, then scores the exported INT8 model on fold 9. Fold 10 is held out of search.
+  A run-local cache can reuse a completed training result for the same architecture across boards.
+  Each new board proposal still incurs a measurement.
 
 ### 3.3 Hardware-in-the-loop measurement
 
@@ -250,8 +256,11 @@ deployment with a live microphone.
 | half_L | joint, L = 0.5 s, S = 1 s | MOTPE | 42 | window length |
 | NSGA2 | joint | NSGA-II | 42 | sampler |
 
-Each run has 150 hardware evaluations, so 1,050 in the seven compared designs. A 50-trial rerun of the Pi
-part of *separate* (after a network outage) brings the total to 1,100 in eight run folders.
+Each main run contributes 150 trial slots, including failed attempts. Together they supply 1,050
+comparative observations. Counting the superseded Pi segment brings the archive to 1,100. Folder boundaries
+differ from the comparison: *separate* uses trials 1–100 of `separate` and all 50 replacement Pi
+trials in `separate_Pi`. A network outage caused 46 failures in the original Pi segment
+(101–150), so we replaced that entire segment. The combined baseline counts 50 trials per board.
 
 **Metrics.**
 
@@ -260,7 +269,9 @@ part of *separate* (after a network outage) brings the total to 1,100 in eight r
 - **Energy per decision** (mJ): measured time × per-board power (Section 3.5). All figures recompute
   energy with the same model, on **basis B** (measured ESP32-S3 active/listen power, datasheet for the
   rest) or **basis A** (datasheet for all boards).
-- **Hypervolume** of the F1–energy front, reference point (7,500 mJ, F1 = 0).
+- **Hypervolume** is the unnormalised area dominated by feasible validation F1–energy points down to
+  F1 = 0 and up to 7,500 mJ. Efficiency curves recompute this area after each trial slot, including
+  failed and infeasible slots in the horizontal budget.
 - **Search cost:** infeasible evaluations, evaluations per board, and training epochs. Wall-clock time is
   not compared, because Colab GPU speed varied from 1.9 to 7.4 s per epoch between runs.
 
@@ -272,7 +283,7 @@ part of *separate* (after a network outage) brings the total to 1,100 in eight r
 - **One run per design** except joint MOTPE (two seeds). The two seeds' hypervolumes differ by 0.9 %.
 - **Unpaired proposals.** Every host restart re-seeds the sampler, so runs do not propose the same
   architectures in the same order.
-- **Physical vs estimated.** All latency and RAM values are physical measurements on the boards. Energy is
+- **Physical vs estimated.** Reported HIL timing and RAM verdicts come from the worker. RAM/flash rejections can occur before inference and peak RAM can be absent. Energy is
   computed from measured time and calibrated or datasheet power; it is not metered per trial.
 
 ---
@@ -315,9 +326,10 @@ seed, so we read this as a consistent direction, not a fixed ratio.
 | Best F1, ESP32-S3 | 0.766 | 0.774 | 0.738 |
 | Best F1, Pi 4 | 0.742 | 0.774 | 0.769 |
 
-The best-F1 gaps are within training noise, and the Pi gap changes sign between seeds. The hypervolume
+The largest board-specific F1 gap (0.036) is below the observed 90th percentile of retraining differences (0.037), and the Pi gap changes sign between seeds. The hypervolume
 gaps are about the size of the gap between the two joint seeds. So the joint search uses its budget
-differently, but **we cannot claim it finds better models**.
+differently, but **we cannot claim it finds better models**. The separate run evaluated boards in blocks,
+starting with 50 RP2040 slots that yielded no feasible model. Its early hypervolume therefore depends on board order.
 
 ### 6.3 Q2 and Q5: Samplers
 
@@ -330,9 +342,10 @@ differently, but **we cannot claim it finds better models**.
 | RP2040 evaluations after start-up | 10 | 40 | 7 |
 | Hypervolume, basis B | 5,498 | 5,390 | 5,403 |
 
-The constraint-aware samplers learn to avoid infeasible candidates: after start-up, MOTPE and NSGA-II spent
-10 and 9 evaluations on them, Random 44. Hypervolume differences (1.7–2.0 %) and all F1 gaps are within the
-seed and training variation, so we do not rank the samplers. NSGA2 also ran newer host code and had one
+Over the same slots 31–150, MOTPE and NSGA-II spent 10 and 9 evaluations on infeasible candidates,
+respectively, compared with 44 for Random. The cutoff is a common budget marker; Random has no
+start-up transition and NSGA-II forms generations from completed trials. The observed hypervolume
+gaps (1.7–2.0 %) come from one run per sampler and do not establish a ranking. NSGA2 also ran newer host code and had one
 manual restart (four failed trials removed).
 
 ### 6.4 Q3: Stopping training for infeasible candidates
@@ -344,9 +357,10 @@ manual restart (four failed trials removed).
 | Total training epochs | 3,736 | 4,350 |
 | Epochs on non-valid trials | 393 (16 trainings stopped early) | 831 |
 
-Skip-training saved about 440 epochs, roughly 10–12 % of a run's training, with no sign of changing the
-search outcome (best F1 0.766 vs 0.778, a tie). The total-epoch difference (−14 %) also includes different
-architectures, since the runs are not paired. Wall-clock time is not compared (different GPUs).
+Non-valid trials consumed 438 fewer epochs with skipping enabled (831 − 393), equivalent to 10.1 %
+of NoSkip’s total. Best validation F1 was 0.766 vs 0.778, a gap of 0.012. The runs trained
+different proposals, so their total difference of 614 epochs does not isolate the effect of skipping.
+Epoch counts also avoid confounding the comparison with differences in Colab GPU speed.
 
 ### 6.5 Q4: A shorter window brings the RP2040 into play
 
@@ -374,7 +388,7 @@ architectures, since the runs are not paired. Wall-clock time is not compared (d
 
 ![64 vs 128 mel](docs/figures/mel_64_vs_128.png)
 
-Both joint seeds chose 64 mel bands most of the time (124 and 98 of 150 evaluations). Among feasible
+Across the seven main runs, 673 slots used 64 bands and 377 used 128. Both joint seeds chose 64 bands most of the time (124 and 98 of 150 evaluations). Among feasible
 models, the median F1 for 64 and 128 mel differs by less than 0.01, below the training noise, while
 128 mel roughly doubles the ESP32-S3 latency (median 183 vs 345 ms in baseline1). On these boards 64 mel is
 the better trade-off.
@@ -393,13 +407,13 @@ evaluations lost to a network outage in the original separate run are not counte
 
 ## 7. What worked, what did not, and limitations
 
-**Worked.** Three very different boards measured unattended through one protocol for 1,100 evaluations; a
+**Worked.** Three boards shared one measurement protocol across all eight recorded folders; a
 bit-exact integer front end on both MCUs; resume after Colab disconnects, laptop reboots and board resets;
 a clear separation between infrastructure failures and real hardware infeasibility.
 
 **Did not work, or only partly.**
 
-- **The RP2040 is not viable at L = 1 s.** No candidate in any run met the deadline; this is a result, and
+- **The RP2040 is not viable at L = 1 s.** No sampled candidate passed both RAM and deadline checks at that window length; this is a result, and
   the shorter window is what changes it.
 - **Infrastructure:** Google Drive sync between Colab and the laptop occasionally delivered results after
   the host's timeout, the phone hotspot that linked the Pi dropped once overnight (the Pi segment was
@@ -427,7 +441,7 @@ a clear separation between infrastructure failures and real hardware infeasibili
   the cross-run analysis (`compare_runs.py`).
 - **Together:** experiment design, integration tests, the presentation and this report.
 
-Details: [CONTRIBUTIONS.md](https://github.com/FleabagEE/embedded-systme-project/blob/main/CONTRIBUTIONS.md).
+Details: [CONTRIBUTIONS.md](CONTRIBUTIONS.md).
 
 ---
 
@@ -435,8 +449,8 @@ Details: [CONTRIBUTIONS.md](https://github.com/FleabagEE/embedded-systme-project
 
 **Takeaway.** Treating the board as a search variable makes the search spend its budget on boards that can
 meet the deadline, and the application spec (here the window length) decides which boards are viable at
-all. Measuring every candidate on its board, with the front end included, is practical at this scale. The
-F1 and hypervolume gains between search designs are within noise.
+all. The three-board worker handled the evaluation budget, including front-end timing in the deadline.
+With one or two seeds per design, the observed F1 and hypervolume differences do not establish a ranking.
 
 **Next steps.**
 
@@ -453,11 +467,10 @@ F1 and hypervolume gains between search designs are within noise.
 
 ## 10. Reproducibility and artifacts
 
-- **Repository:** <https://github.com/FleabagEE/embedded-systme-project>. Submitted version: tag
-  `final-submission`; the commit hash is given in our Gradescope submission.
-- **Reproduction steps:** [REPRODUCING.md](https://github.com/FleabagEE/embedded-systme-project/blob/main/REPRODUCING.md).
-  Without the boards, every figure and table can be regenerated from the saved run data in
-  [`results/runs/`](https://github.com/FleabagEE/embedded-systme-project/tree/main/results/runs) (replay of recorded measurements, not new hardware runs).
+- **Repository:** <https://github.com/FleabagEE/embedded-systme-project>. The host revision for each experiment is recorded in its configuration snapshot.
+- **Reproduction steps:** [REPRODUCING.md](REPRODUCING.md).
+  Without boards, readers can analyse the public trial records in
+  [the results archive](results/README.md) and check the comparison against the published tables. Some timing and fault diagnostics require unpublished logs.
 - **Results:** [`results/`](results/README.md): run data, the cross-run comparison
   ([`summary.md`](results/nas_comparison/summary.md)) and all figures.
 - **Hardware:** [`hardware/`](hardware/README.md): worker, firmware, wiring and setup; the worker code is
@@ -466,7 +479,7 @@ F1 and hypervolume gains between search designs are within noise.
   [official page](https://urbansounddataset.weebly.com/urbansound8k.html).
 - **Slides:** [Final presentation (PDF, Dec 10, 2026)](docs/slides/final-presentation.pdf) ·
   [Midterm checkpoint (PDF, Nov 10, 2026)](docs/slides/midterm-checkpoint.pdf); source files in
-  [`docs/slides/`](https://github.com/FleabagEE/embedded-systme-project/tree/main/docs/slides).
+  [PowerPoint format](docs/slides/final-presentation.pptx).
 
 ## References
 

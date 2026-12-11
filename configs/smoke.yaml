@@ -1,5 +1,6 @@
 environment:
   host: local
+  measurement: proxy
   run_name: smoke_nas
   local_dataset_path: communications/.smoke-audio-200
   trials: 4

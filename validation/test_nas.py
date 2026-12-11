@@ -288,7 +288,7 @@ class Contract(unittest.TestCase):
 
     def test_feasibility_hv_schema(self):
         expected = (
-            (ROOT / "Hardware_Integration_Guide.md")
+            (ROOT / "hardware" / "HIL_PROTOCOL.md")
             .read_text()
             .split("```csv\n")[1]
             .splitlines()[0]

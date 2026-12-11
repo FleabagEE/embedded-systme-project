@@ -1,5 +1,0 @@
-# Joint sampler ablation: inherit the full default experiment.
-environment:
-  sampler: NSGA-II
-  population_size: 25
-  run_name: audio_nas_nsga2

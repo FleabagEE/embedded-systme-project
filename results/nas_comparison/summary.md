@@ -1,6 +1,6 @@
-# HIL NAS runs, December 2026: what the eight runs show
+# HIL NAS runs, December 2026: seven main runs
 
-Runs (150 hardware evaluations each; one run per configuration, except joint TPE, which has two seeds):
+The archive contains 1,100 trial slots including 50 superseded Pi trials. The comparison uses 1,050 slots from seven main runs (150 trials each; one run per configuration, except joint TPE, which has two seeds):
 
 | Run | Design | Differs from baseline1 in |
 |---|---|---|
@@ -35,7 +35,7 @@ same architecture trained in two runs differs by a median of 0.016, with a 90th 
 a maximum of 0.050 (69 pairs). So any F1 gap below about 0.037 is within what retraining alone
 produces. (Side note: the first six run folders alone gave 40 pairs with a 90th percentile of 0.035.)
 
-## 0. Integrity and settings (all eight runs pass)
+## 0. Integrity and settings (all eight archived folders pass)
 
 - **Report integrity:**
   - every report has contiguous trial numbers, no duplicate (trial, attempt), every row `finalized`, and
@@ -131,8 +131,7 @@ Plots: `q1_fronts.png`, `q1_hypervolume.png`, `q1_board_choice.png`; basis B. Jo
   | ESP32-S3 | 0.7660 | **0.7739** | 0.7377 | +0.028 / +0.036 |
   | Pi 4 | 0.7419 | **0.7739** | 0.7691 | −0.027 / +0.005 (tie) |
 
-  All gaps are **within the measured training noise** (90th percentile 0.037, max 0.050), so none is a
-  real difference. The Pi gap even changes sign between the two joint seeds.
+  All gaps are **within the measured training noise** (90th percentile 0.037, max 0.050), so these observations alone cannot establish a ranking. The Pi gap even changes sign between the two joint seeds.
 - **Where the budget went:**
 
   | | RP2040 | ESP32-S3 | Pi 4 |
@@ -200,7 +199,7 @@ Plots: `q3_epochs.png`, `q3_fronts.png`; basis B.
   | Total epochs | 3,736 | 4,350 |
   | Epochs on non-valid trials | 393 (16 trainings stopped early) | 831 |
 
-  skip_training saved about 440 epochs, roughly 10-12 % of a run's training: about 23 min at
+  Non-valid trials used 438 fewer epochs with skipping enabled, about 10 % of NoSkip’s total. At each run’s observed speed, 438 epochs represent about 23 min at
   baseline1's GPU speed, or 54 min at NoSkip's.
 - **Wall time is not comparable:** 11.4 h NoSkip vs 4.9 h baseline1 of active host time, but Colab ran
   at 7.4 vs 3.1 s/epoch, so the hours mostly measure the GPU session. The other runs were random at
@@ -309,8 +308,7 @@ between the two joint TPE seeds, so it is not claimable either. NSGA2 also ran d
 
 **Can claim** (robust to the single-run limits):
 
-1. **The pipeline is reliable at this scale.** 1,100 hardware evaluations in eight run folders (1,050
-   in the seven compared designs) passed every integrity check. All FAILs were infrastructure (Drive
+1. **The pipeline is reliable at this scale.** 1,100 archived trial slots (1,050 in the seven main runs and 50 in the original Pi segment) passed every integrity check. All FAILs were infrastructure (Drive
    sync, USB, governor), and two runs had none. (Not counted: the four NSGA2 trials removed by its
    manual restart, also infrastructure.)
 2. **A constraint-aware TPE wastes far fewer evaluations on infeasible hardware than Random** (10 vs 44
@@ -319,10 +317,9 @@ between the two joint TPE seeds, so it is not claimable either. NSGA2 also ran d
    spends a fixed third on the RP2040, where nothing was feasible at L = 1 s. The board split varies a
    lot between seeds 42 and 43 (ESP32-S3 117 vs 92, Pi 4 15 vs 30, RP2040 18 vs 28), but the joint
    search spent fewer evaluations on the RP2040 than separate's 50 in both.
-4. **skip_training saves about 10-12 % of training epochs**, with no sign of changing the search
-   outcome.
+4. **Non-valid trials consumed 438 fewer epochs in the skip-enabled run.** The proposals were unpaired.
 5. **L = 0.5 s:**
-   - halves the log-mel cost on every board;
+   - roughly halves log-mel time on the MCUs and reduces it on the Pi;
    - makes RP2040 models feasible (2 found, one only possible at L = 0.5 s);
    - lowers ESP32-S3 energy per 1 s period by 19-44 %, depending on the sleep-power assumption;
    - shows no measurable F1 loss in this run.
@@ -351,7 +348,7 @@ between the two joint TPE seeds, so it is not claimable either. NSGA2 also ran d
   (sha256-identical to the Drive folders; Drive read-only).
 - Worker journals: `analysis_scripts/hil_worker/results/<run>/worker_journal.jsonl`.
 - Host code `6cba574` (`analysis_scripts/hil_worker/results/crest_integration_6cba574/`):
-  `measurement_outcome()` / `verify_outcome()` (policy v3), seeding in `nas/search.py`. NSGA2 ran host
-  `4f485a9`, which is not in this repo; its rows are checked with the `6cba574` rules and all pass.
+  `measurement_outcome()` / `verify_outcome()` (policy v3), seeding in `nas/search.py`. NSGA2 recorded host
+  `4f485a9`; its rows are checked with the `6cba574` rules and all pass.
 - Power: `analysis_scripts/energy/board_power.yaml` (datasheet), `board_power_measured.yaml` (INA228);
   log-mel windows: `preprocessing.yaml` (0.5 s measured 2026-12-06).
