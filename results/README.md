@@ -51,7 +51,10 @@ worker logs are not published (they contain machine paths and addresses); their 
 - `q1_*` … `q5_*.png`: the figures. Each footer names its energy basis.
 
 These files are copies of `analysis_scripts/nas_comparison/` in the worker submodule
-([`hardware/crest`](../hardware/crest), commit `52ac715`). The script that regenerates them,
+([`hardware/crest`](../hardware/crest), commit `52ac715`). The wording of `summary.md` was edited in
+this repository afterwards to describe the archive as seven main runs plus the superseded Pi segment,
+and to state the skip-training saving exactly (438 epochs, about 10 % of NoSkip's total, instead of
+about 440, 10–12 %); its data and tables are unchanged. The script that regenerates them,
 `compare_runs.py`, is there too. Paths in `summary.md` (`analysis_scripts/...`) are relative to that
 submodule. `~/hil3_results/` is the local backup of the run folders the script reads.
 

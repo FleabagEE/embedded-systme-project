@@ -467,6 +467,7 @@ With one or two seeds per design, the observed F1 and hypervolume differences do
 
 ## 10. Reproducibility and artifacts
 
+- **Submitted version:** tag `final-submission`; the commit hash is given in our Gradescope submission.
 - **Repository:** <https://github.com/FleabagEE/embedded-systme-project>. The host revision for each experiment is recorded in its configuration snapshot.
 - **Reproduction steps:** [REPRODUCING.md](REPRODUCING.md).
   Without boards, readers can analyse the public trial records in
@@ -478,8 +479,9 @@ With one or two seeds per design, the observed F1 and hypervolume differences do
 - **Data:** UrbanSound8K is not redistributed here (CC BY-NC 3.0); download it from the
   [official page](https://urbansounddataset.weebly.com/urbansound8k.html).
 - **Slides:** [Final presentation (PDF, Dec 10, 2026)](docs/slides/final-presentation.pdf) ·
-  [Midterm checkpoint (PDF, Nov 10, 2026)](docs/slides/midterm-checkpoint.pdf); source files in
-  [PowerPoint format](docs/slides/final-presentation.pptx).
+  [Midterm checkpoint (PDF, Nov 10, 2026)](docs/slides/midterm-checkpoint.pdf); source files:
+  [final (PowerPoint)](docs/slides/final-presentation.pptx) ·
+  [midterm (PowerPoint)](docs/slides/midterm-checkpoint.pptx).
 
 ## References
 
