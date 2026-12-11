@@ -11,16 +11,16 @@ application:
   fixed_runtime_overhead_bytes: [84580, 79072, 0]
 environment:
   host: colab
-  measurement: proxy
+  measurement: HIL #proxy,HIL
   hw_selection: joint
   trials: 150
   skip_training: true
   sampler: MOTPE  # MOTPE, Random or NSGA-II
-  population_size: 25  # NSGA-II only; integer >= 2
+  population_size: 30  # NSGA-II only; integer >= 2
   sampler_seed: 42
-  n_startup_trials: 10
-  measurement_timeout_s: 120
-  poll_interval_s: 2
+  n_startup_trials: 30
+  measurement_timeout_s: 300
+  poll_interval_s: 10
   resume: true
   training_cache_dir: null  # Optional shared artifact cache across compatible runs
   training_cache: true
@@ -33,7 +33,7 @@ environment:
   local_dataset_path: null
 search:
   platforms: [RP2040, ESP32-S3, Pi4]
-  mel_bins: [64]
+  mel_bins: [64,128]
   depth: 3
   blocks_per_stage: [1, 2]
   conv_types: [SC, DW, IR2, IR4]
@@ -41,7 +41,7 @@ search:
   widths_by_stage: [[16, 24], [24, 32], [32, 48]]
 training:
   epochs: 55
-  patience: 8
+  patience: 10
   monitor: val_acc
   batch_size: 128
   optimizer: Adam

@@ -1,4 +1,4 @@
-# Results: HIL NAS runs (December 2026), eight run folders
+# Results: HIL NAS runs (December 2026)
 
 | Run folder | Design | Sampler | Seed | Measurement timeout | Differs from baseline1 in |
 |---|---|---|---|---|---|
@@ -11,8 +11,7 @@
 | baseline2 | joint, same settings as baseline1 | TPE (MOTPE) | 43 | 300 s | seed (a replicate) |
 | NSGA2 | joint | NSGA-II (population 30) | 42 | 300 s | sampler |
 
-Each design has 150 hardware evaluations on RP2040, ESP32-S3 and Raspberry Pi 4 (separate: trials
-1-100 of `separate` plus the 50 of `separate_Pi`).
+Seven main runs contribute 150 trials each (1,050 compared). The 50 superseded Pi trials bring the archive to 1,100 slots. The table lists physical folders; the separate baseline below spans two folders.
 
 ## [`runs/`](runs)
 
@@ -24,8 +23,7 @@ One folder per run, as written by the host and the HIL worker:
 | `optuna_history.json` | every proposal's parameters and the values told to Optuna |
 | `config.txt` | the run's resolved settings; `dataset_drive_path` and `output_root` are replaced by `<drive>/...` (stated in its header) |
 
-`separate/` holds trials 1-150 of the original separate run. Its Pi segment (101-150) failed on a
-network outage, and the comparison uses `separate_Pi/` (trials 1-50) for the Pi instead.
+`separate/` holds trials 1-150 of the original separate run. A network outage affected its Pi segment (101–150): 46 rows record `connection_error`, and four completed. The comparison replaces all 50 with `separate_Pi/` trials 1–50. Together with `separate/` trials 1–100, these give 50 trials per board.
 
 `NSGA2/` comes from the run folder's `rollback/`: after the run, an accidental "run all" of the
 notebook's rollback cell cut the top-level copy back to 82 trials, and `rollback/` holds the complete
@@ -53,7 +51,10 @@ worker logs are not published (they contain machine paths and addresses); their 
 - `q1_*` … `q5_*.png`: the figures. Each footer names its energy basis.
 
 These files are copies of `analysis_scripts/nas_comparison/` in the worker submodule
-([`hardware/crest`](../hardware/crest), commit `52ac715`). The script that regenerates them,
+([`hardware/crest`](../hardware/crest), commit `52ac715`). The wording of `summary.md` was edited in
+this repository afterwards to describe the archive as seven main runs plus the superseded Pi segment,
+and to state the skip-training saving exactly (438 epochs, about 10 % of NoSkip's total, instead of
+about 440, 10–12 %); its data and tables are unchanged. The script that regenerates them,
 `compare_runs.py`, is there too. Paths in `summary.md` (`analysis_scripts/...`) are relative to that
 submodule. `~/hil3_results/` is the local backup of the run folders the script reads.
 

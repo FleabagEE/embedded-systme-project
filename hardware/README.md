@@ -1,9 +1,8 @@
 # Hardware: the HIL worker and the three boards
 
-This folder is the hardware half of the platform-aware NAS. The host (Colab, `nas/` in this repository; from
-the `crest_integration` branch, to be merged into `main`) proposes and trains models. For every trial it publishes a dummy int8
+This folder is the hardware half of the platform-aware NAS. The host (Colab, `nas/` in this repository) proposes and trains models. For every trial it publishes a dummy int8
 model into a shared run folder. The **HIL worker** measures that model on the requested board and
-writes the hardware columns of the run's `report.csv`.
+writes the hardware columns of the run's `report.csv`. See the [HIL protocol](HIL_PROTOCOL.md) for the wire format and lifecycle.
 
 The worker, firmware, benches and energy model live in our CREST fork, included here as a git
 submodule:
